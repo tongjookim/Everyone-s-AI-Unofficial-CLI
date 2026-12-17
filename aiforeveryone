@@ -407,12 +407,29 @@ def agent_ui(parser):
     브라우저/웹 브리지처럼 터미널을 직접 쓰는 명령은 잠시 UI를 해제하고 실행한다.
     """
     import curses
+    import locale
     import shlex
+    import unicodedata
+
+    def _cwidth(c):
+        return 2 if unicodedata.east_asian_width(c) in 'WF' else 0 if unicodedata.combining(c) else 1
+
+    def _dwidth(s):
+        return sum(_cwidth(c) for c in s)
 
     def _wrap(text, w):
         if w <= 1:
             return [text]
-        return [text[i:i + w] for i in range(0, max(len(text), 1), w)]
+        rows, cur, cw = [], [], 0
+        for c in text:
+            cwid = _cwidth(c)
+            if cw + cwid > w and cur:
+                rows.append(''.join(cur))
+                cur, cw = [], 0
+            cur.append(c)
+            cw += cwid
+        rows.append(''.join(cur))
+        return rows
 
     def main_loop(stdscr):
         curses.curs_set(1)
@@ -465,7 +482,7 @@ def agent_ui(parser):
             hint = ' help · quit · status · docs · gmail · browser · web · model · reset │ 일반 텍스트 = 모델 질문 '
             put(H - 1, 0, hint, W - 2, curses.color_pair(3))
             try:
-                stdscr.move(y, min(len(prompt) + len(''.join(buf)), W - 2))
+                stdscr.move(y, min(_dwidth(prompt + ''.join(buf)), W - 2))
             except curses.error:
                 pass
             stdscr.refresh()
@@ -485,13 +502,21 @@ def agent_ui(parser):
         err_count = 0
         while True:
             draw()
-            ch = stdscr.getch()
+            try:
+                ch = stdscr.get_wch()   # 한글 등 다국어 입력을 위해 와이드 문자로 읽음
+            except curses.error:
+                ch = -1
             if ch == -1:      # 입력 없음/ERR (EOF 등) - 반복되면 종료
                 err_count += 1
                 if err_count >= 3:
                     return
                 continue
             err_count = 0
+            if isinstance(ch, str) and ord(ch) > 255:
+                buf.append(ch)  # 한글·기타 다국어 문자
+                continue
+            if isinstance(ch, str):
+                ch = {'\n': 10, '\r': 13, '\x7f': 127, '\x03': 3, '\x04': 4}.get(ch, ord(ch))
             if ch in (10, 13, curses.KEY_ENTER):
                 line = ''.join(buf).strip()
                 buf.clear()
@@ -552,6 +577,7 @@ def agent_ui(parser):
             elif 32 <= ch < 0x110000:
                 buf.append(chr(ch))
 
+    locale.setlocale(locale.LC_ALL, '')  # UTF-8 입력/표시 (한글 IME)
     curses.wrapper(main_loop)
 
 
