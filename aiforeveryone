@@ -29,6 +29,7 @@ GDB = BASE + '/.openclaw/state/openclaw.sqlite'
 ADOT_SYNC = BASE + '/Documents/문서/md/에이닷올-대화-동기화.md'
 WIDGET = BASE + '/Desktop/문서-위젯.html'
 HCONFIG = BASE + '/.openclaw/aiforeveryone.json'
+COOKIE_PATH = BASE + '/.openclaw/cookies.txt'
 MODEL_DEFAULT = 'qwen/qwen3-4b-2507'
 ADOT_BIN = '/usr/local/bin/webbridge'
 # 웹 AI를 '모델'처럼 선택할 수 있게 하는 백엔드 (webbridge 사이트 이름)
@@ -120,7 +121,7 @@ def cmd_web(args):
 
 def cmd_adot(args):
     rest = getattr(args, 'rest', [])
-    if rest and rest[0] in ('check', 'login', 'pull', 'ask', 'new'):
+    if rest and rest[0] in ('check', 'login', 'pull', 'ask', 'new', 'cookies'):
         os.execv(ADOT_BIN, [ADOT_BIN, 'adot'] + rest)
     age = file_age(ADOT_SYNC)
     if age is None:
@@ -264,6 +265,53 @@ def cmd_model(args):
     print(f'모델 선택: {args.id}')
 
 
+def cmd_cookies(args):
+    act = args.action or 'list'
+    jar = _cookie_jar()
+    if act == 'list':
+        items = sorted(jar, key=lambda c: (c.domain, c.name))
+        if not items:
+            print(f'저장된 쿠키 없음 ({COOKIE_PATH})')
+            return
+        print(f'저장된 쿠키 ({COOKIE_PATH}):')
+        for c in items:
+            exp = time.strftime('%m-%d %H:%M', time.localtime(c.expires)) if c.expires else '세션'
+            print(f'  {c.domain:<28} {c.name:<28} 만료 {exp}')
+    elif act == 'clear':
+        dom = args.target or ''
+        keep = [c for c in jar if dom and dom not in c.domain]
+        removed = len(list(jar)) - len(keep)
+        jar.clear()
+        for c in keep:
+            jar.set_cookie(c)
+        jar.save(ignore_discard=True, ignore_expires=True)
+        print(f'쿠키 {removed}개 삭제' + (f' ({dom})' if dom else ''))
+    elif act == 'import':
+        site = args.target
+        if not site:
+            sys.exit('사이트 이름이 필요합니다: cookies import adot|eeum|toktok')
+        r = subprocess.run([ADOT_BIN, site, 'cookies'], capture_output=True, text=True, timeout=60)
+        if r.returncode != 0:
+            sys.exit((r.stderr or 'webbridge 실패').strip())
+        host, _, cookie_str = r.stdout.strip().partition('|')
+        if not cookie_str:
+            print(f'{host}: 공유 가능한 쿠키 없음 (HttpOnly 쿠키는 브라우저 JS로 읽을 수 없음)')
+            return
+        import http.cookiejar
+        added = 0
+        for pair in cookie_str.split('; '):
+            if '=' not in pair:
+                continue
+            name, val = pair.split('=', 1)
+            jar.set_cookie(http.cookiejar.Cookie(
+                version=0, name=name, value=val, port=None, port_spec=None,
+                domain=host, path='/', secure=False, expires=None, discard=False,
+                comment=None, comment_url=None, rest={}, rfc2109=False))
+            added += 1
+        jar.save(ignore_discard=True, ignore_expires=True)
+        print(f'{host} 쿠키 {added}개 저장 → {COOKIE_PATH}')
+
+
 _BSKIP = {'script', 'style', 'noscript', 'template', 'svg'}
 _BBLOCK = {'p', 'div', 'br', 'li', 'tr', 'h1', 'h2', 'h3', 'h4', 'h5', 'h6',
            'section', 'article', 'header', 'footer', 'pre', 'blockquote', 'ul', 'ol', 'table'}
@@ -321,6 +369,17 @@ def _stream_write(s):
     sys.stdout.flush()
 
 
+def _cookie_jar():
+    """영속 쿠키 저장소 (Mozilla 형식). 브라우저 로그인 세션을 CLI에서 재사용하기 위한 것."""
+    import http.cookiejar
+    jar = http.cookiejar.MozillaCookieJar(COOKIE_PATH)
+    try:
+        jar.load(ignore_discard=True, ignore_expires=True)
+    except Exception:
+        pass
+    return jar
+
+
 def _ssl_ctx():
     import ssl
     try:
@@ -334,26 +393,41 @@ def _ssl_ctx():
 
 
 def render_page(url):
-    """URL 을 가져와 실시간으로 텍스트 출력. (links, title, final_url) 반환."""
+    """URL 을 가져와 실시간으로 텍스트 출력. (links, title, final_url) 반환.
+
+    쿠키 저장소를 사용해 브라우저에서 공유된 로그인 세션을 재사용하고,
+    새로 받은 쿠키는 저장한다.
+    """
+    jar = _cookie_jar()
+    opener = urllib.request.build_opener(
+        urllib.request.HTTPCookieProcessor(jar),
+        urllib.request.HTTPSHandler(context=_ssl_ctx()))
     req = urllib.request.Request(url, headers={'User-Agent': 'aiforeveryone-cli-browser/1.0'})
-    with urllib.request.urlopen(req, timeout=30, context=_ssl_ctx()) as r:
-        ctype = r.headers.get_content_type()
-        cs = r.headers.get_content_charset() or 'utf-8'
-        try:
-            dec = codecs.getincrementaldecoder(cs)(errors='replace')
-        except LookupError:
-            dec = codecs.getincrementaldecoder('utf-8')(errors='replace')
-        if ctype == 'text/html':
-            parser = _TextExtract(_stream_write)
+    try:
+        with opener.open(req, timeout=30) as r:
+            ctype = r.headers.get_content_type()
+            cs = r.headers.get_content_charset() or 'utf-8'
+            try:
+                dec = codecs.getincrementaldecoder(cs)(errors='replace')
+            except LookupError:
+                dec = codecs.getincrementaldecoder('utf-8')(errors='replace')
+            if ctype == 'text/html':
+                parser = _TextExtract(_stream_write)
+                for chunk in iter(lambda: r.read(8192), b''):
+                    parser.feed(dec.decode(chunk))
+                parser.feed(dec.decode(b'', final=True))
+                parser.close()
+                return parser.links, parser.title, r.geturl()
             for chunk in iter(lambda: r.read(8192), b''):
-                parser.feed(dec.decode(chunk))
-            parser.feed(dec.decode(b'', final=True))
-            parser.close()
-            return parser.links, parser.title, r.geturl()
-        for chunk in iter(lambda: r.read(8192), b''):
-            _stream_write(dec.decode(chunk))
-        _stream_write(dec.decode(b'', final=True))
-        return [], '', r.geturl()
+                _stream_write(dec.decode(chunk))
+            _stream_write(dec.decode(b'', final=True))
+            return [], '', r.geturl()
+    finally:
+        # 로그인 세션 등 새 쿠키를 저장 (다음 실행에서 재사용)
+        try:
+            jar.save(ignore_discard=True, ignore_expires=True)
+        except Exception:
+            pass
 
 
 def cmd_browser(args):
@@ -398,7 +472,7 @@ def cmd_browser(args):
             url = urllib.parse.urljoin(final, links[int(cmd) - 1][0])
 
 
-COMMANDS = ('docs', 'widget', 'adot', 'web', 'browser', 'gmail', 'monitor', 'status', 'ask', 'model')
+COMMANDS = ('docs', 'widget', 'adot', 'web', 'browser', 'cookies', 'gmail', 'monitor', 'status', 'ask', 'model')
 
 
 def agent_ui(parser):
@@ -674,6 +748,11 @@ def main():
     p = sub.add_parser('model', help='모델 목록/선택 (로컬 LM Studio + adot)')
     p.add_argument('id', nargs='?', help='선택할 모델 id (생략 시 목록)')
     p.set_defaults(fn=cmd_model)
+
+    p = sub.add_parser('cookies', help='쿠키 저장소: list | import <site> | clear [domain]')
+    p.add_argument('action', nargs='?', choices=['list', 'import', 'clear'])
+    p.add_argument('target', nargs='?')
+    p.set_defaults(fn=cmd_cookies)
 
     if len(sys.argv) == 1:
         if sys.stdin.isatty() and sys.stdout.isatty():

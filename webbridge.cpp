@@ -205,6 +205,10 @@ static std::string js_send(const Site& site, const std::string& question) {
     return s.str();
 }
 
+// 현재 탭의 쿠키(document.cookie)와 호스트를 반환 - CLI 쿠키 저장소로 공유하기 위한 용도
+static const char* JS_COOKIES =
+    "(() => location.hostname + '|' + document.cookie)()";
+
 // 새 대화 버튼 클릭 (에이닷올/이음큐브/톡톡박사 공통 패턴)
 static const char* JS_NEW_CHAT =
     "(() => {"
@@ -377,6 +381,13 @@ static int cmd_new(const Site& site) {
     return out == "NEW_CHAT_CLICKED" ? 0 : 1;
 }
 
+static int cmd_cookies(const Site& site) {
+    std::string out;
+    if (chrome_js(site, JS_COOKIES, out)) return 1;
+    std::cout << out << "\n";
+    return 0;
+}
+
 static int cmd_login(const Site& site, const std::string& url, bool do_open) {
     std::string st;
     if (chrome_js(site, JS_LOGIN_STATE, st)) return 1;
@@ -427,6 +438,7 @@ int main(int argc, char** argv) {
     std::string cmd = argv[argi++];
     if (cmd == "check") return cmd_check(*site);
     if (cmd == "new") return cmd_new(*site);
+    if (cmd == "cookies") return cmd_cookies(*site);
     if (cmd == "pull") {
         std::string out_path;
         for (int i = argi; i + 1 < argc; ++i)
