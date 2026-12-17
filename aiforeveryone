@@ -198,6 +198,180 @@ LLM_URL = 'http://127.0.0.1:1234/v1/chat/completions'
 LLM_MODEL = 'qwen/qwen3-4b-2507'
 
 
+# ---------------------------------------------------------------- WebSocket 전송
+import hashlib, socket, struct
+
+_WS_GUID = '258EAFA5-E914-47DA-95CA-C5AB0DC85B11'
+
+
+def _ws_frame(payload, opcode=1, mask=False):
+    b = payload.encode() if isinstance(payload, str) else payload
+    hdr = bytes([0x80 | opcode])
+    mbit = 0x80 if mask else 0
+    n = len(b)
+    if n < 126:
+        hdr += bytes([mbit | n])
+    elif n < 65536:
+        hdr += bytes([mbit | 126]) + struct.pack('>H', n)
+    else:
+        hdr += bytes([mbit | 127]) + struct.pack('>Q', n)
+    if mask:
+        key = os.urandom(4)
+        hdr += key
+        b = bytes(x ^ key[i % 4] for i, x in enumerate(b))
+    return hdr + b
+
+
+def _ws_read(sock):
+    """프레임 하나 읽기 → (opcode, payload bytes)"""
+    def rd(n):
+        buf = b''
+        while len(buf) < n:
+            chunk = sock.recv(n - len(buf))
+            if not chunk:
+                raise ConnectionError('closed')
+            buf += chunk
+        return buf
+    h = rd(2)
+    opcode = h[0] & 0x0f
+    masked = h[1] & 0x80
+    n = h[1] & 0x7f
+    if n == 126:
+        n = struct.unpack('>H', rd(2))[0]
+    elif n == 127:
+        n = struct.unpack('>Q', rd(8))[0]
+    key = rd(4) if masked else None
+    data = rd(n) if n else b''
+    if key:
+        data = bytes(x ^ key[i % 4] for i, x in enumerate(data))
+    return opcode, data
+
+
+def _ws_connect(host, port, path='/'):
+    s = socket.create_connection((host, port), timeout=10)
+    key = __import__('base64').b64encode(os.urandom(16)).decode()
+    s.sendall((f'GET {path} HTTP/1.1\r\nHost: {host}:{port}\r\nUpgrade: websocket\r\n'
+               f'Connection: Upgrade\r\nSec-WebSocket-Key: {key}\r\n'
+               f'Sec-WebSocket-Version: 13\r\n\r\n').encode())
+    resp = b''
+    while b'\r\n\r\n' not in resp:
+        chunk = s.recv(4096)
+        if not chunk:
+            raise ConnectionError('handshake closed')
+        resp += chunk
+    if b' 101 ' not in resp.split(b'\r\n')[0]:
+        raise ConnectionError('handshake failed: ' + resp.split(b'\r\n')[0].decode('latin1'))
+    return s
+
+
+def ws_ask(prompt, history, ws_url):
+    """웹소켓으로 모델 응답을 스트리밍. wsbridge 서버(127.0.0.1:포트)와 통신."""
+    m = re.match(r'ws://([^:/]+):(\d+)', ws_url)
+    if not m:
+        raise ValueError(f'잘못된 ws_url: {ws_url}')
+    s = _ws_connect(m.group(1), int(m.group(2)))
+    acc = []
+    history.append({'role': 'user', 'content': prompt})
+    try:
+        s.sendall(_ws_frame(json.dumps({'model': current_model(), 'messages': history}), mask=True))
+        while True:
+            op, data = _ws_read(s)
+            if op == 8:
+                break
+            if op != 1:
+                continue
+            msg = json.loads(data.decode())
+            if msg.get('type') == 'delta':
+                acc.append(msg['text'])
+                sys.stdout.write(msg['text'])
+                sys.stdout.flush()
+            elif msg.get('type') == 'done':
+                break
+            elif msg.get('type') == 'error':
+                raise RuntimeError(msg.get('error'))
+    finally:
+        try:
+            s.sendall(_ws_frame(b'', opcode=8, mask=True))
+        except Exception:
+            pass
+        s.close()
+    print()
+    reply = ''.join(acc).strip()
+    history.append({'role': 'assistant', 'content': reply})
+    del history[:-12]
+
+
+def cmd_wsbridge(args):
+    """로컬 WebSocket 서버: 수신한 채팅 요청을 LM Studio HTTP로 프록시하고 응답을 WS로 스트리밍."""
+    import threading
+
+    def handle(conn):
+        try:
+            head = b''
+            while b'\r\n\r\n' not in head:
+                chunk = conn.recv(4096)
+                if not chunk:
+                    return
+                head += chunk
+            key = re.search(rb'Sec-WebSocket-Key: (\S+)', head)
+            if not key:
+                return
+            accept = __import__('base64').b64encode(
+                hashlib.sha1(key.group(1) + _WS_GUID.encode()).digest()).decode()
+            conn.sendall(('HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\n'
+                          'Connection: Upgrade\r\n'
+                          f'Sec-WebSocket-Accept: {accept}\r\n\r\n').encode())
+            while True:
+                op, data = _ws_read(conn)
+                if op == 8:
+                    return
+                if op != 1:
+                    continue
+                req = json.loads(data.decode())
+                payload = {'model': req.get('model') or MODEL_DEFAULT,
+                           'messages': req.get('messages') or [],
+                           'temperature': 0.3, 'max_tokens': 800, 'stream': True}
+                try:
+                    rq = urllib.request.Request(LLM_URL, data=json.dumps(payload).encode(),
+                                                headers={'Content-Type': 'application/json'})
+                    with urllib.request.urlopen(rq, timeout=180) as r:
+                        for raw in r:
+                            line = raw.decode('utf-8', 'replace').strip()
+                            if not line.startswith('data:'):
+                                continue
+                            d = line[5:].strip()
+                            if d == '[DONE]':
+                                break
+                            try:
+                                delta = json.loads(d)['choices'][0]['delta'].get('content') or ''
+                            except Exception:
+                                continue
+                            if delta:
+                                conn.sendall(_ws_frame(json.dumps({'type': 'delta', 'text': delta})))
+                    conn.sendall(_ws_frame(json.dumps({'type': 'done'})))
+                except Exception as e:
+                    conn.sendall(_ws_frame(json.dumps({'type': 'error', 'error': str(e)})))
+        except (ConnectionError, OSError):
+            pass
+        finally:
+            try:
+                conn.close()
+            except Exception:
+                pass
+
+    srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    srv.bind(('127.0.0.1', args.port))
+    srv.listen(5)
+    print(f'WS 브리지 실행 중: ws://127.0.0.1:{args.port}  (Ctrl-C 종료)')
+    try:
+        while True:
+            conn, _ = srv.accept()
+            threading.Thread(target=handle, args=(conn,), daemon=True).start()
+    except KeyboardInterrupt:
+        pass
+
+
 def ask_local(prompt, history):
     """선택된 모델(로컬 LM Studio 또는 웹 AI 브리지)에 프롬프트 전달.
 
@@ -209,6 +383,15 @@ def ask_local(prompt, history):
         subprocess.run([ADOT_BIN, model, 'ask', prompt])
         return ''
     history.append({'role': 'user', 'content': prompt})
+    ws_url = _load_cfg().get('ws_url')
+    if ws_url:
+        try:
+            ws_ask(prompt, history, ws_url)
+            return ''
+        except Exception as e:
+            history.pop()
+            print(f'\n⚠️ 웹소켓 전송 오류: {e} - HTTP로 대체합니다')
+            history.append({'role': 'user', 'content': prompt})
     payload = {'model': model, 'messages': history, 'temperature': 0.3,
                'max_tokens': 800, 'stream': True}
     req = urllib.request.Request(LLM_URL, data=json.dumps(payload).encode(),
@@ -488,7 +671,7 @@ def cmd_browser(args):
             url = urllib.parse.urljoin(final, links[int(cmd) - 1][0])
 
 
-COMMANDS = ('docs', 'widget', 'adot', 'web', 'browser', 'cookies', 'login', 'gmail', 'monitor', 'status', 'ask', 'model')
+COMMANDS = ('docs', 'widget', 'adot', 'web', 'browser', 'cookies', 'login', 'wsbridge', 'gmail', 'monitor', 'status', 'ask', 'model')
 
 
 def agent_ui(parser):
@@ -789,6 +972,10 @@ def main():
     p = sub.add_parser('login', help='브라우저 로그인 → 세션(쿠키) 자동 저장 (site: adot|eeum|toktok)')
     p.add_argument('site', nargs='?', default='adot')
     p.set_defaults(fn=cmd_login)
+
+    p = sub.add_parser('wsbridge', help='로컬 WebSocket 브리지 실행 (모델 통신을 WS로)')
+    p.add_argument('--port', type=int, default=8766)
+    p.set_defaults(fn=cmd_wsbridge)
 
     if len(sys.argv) == 1:
         if sys.stdin.isatty() and sys.stdout.isatty():
