@@ -553,7 +553,7 @@ def agent_ui(parser):
             prompt = f'aiforeveryone[{short_model(current_model())}]> '
             y = H - 2
             put(y, 0, prompt + ''.join(buf), W - 2, curses.color_pair(2))
-            hint = ' help · quit · status · docs · gmail · browser · web · model · reset │ 일반 텍스트 = 모델 질문 '
+            hint = ' / 로 명령 호출 · help · quit · status · docs · gmail · browser · web · model · reset │ 일반 텍스트 = 모델 질문 '
             put(H - 1, 0, hint, W - 2, curses.color_pair(3))
             try:
                 stdscr.move(y, min(_dwidth(prompt + ''.join(buf)), W - 2))
@@ -600,6 +600,14 @@ def agent_ui(parser):
                 hidx = len(hist)
                 out.append(f'> {line}')
                 del out[:-400]
+                if line.startswith('/'):
+                    line = line[1:].strip()
+                    if not line:
+                        out.append('명령: /' + ', /'.join(COMMANDS + ('reset', 'clear', 'quit', 'help')))
+                        continue
+                    if line.split()[0] not in COMMANDS + ('reset', 'clear', 'quit', 'exit', 'q', 'help'):
+                        out.append(f'알 수 없는 명령: /{line.split()[0]}  (/만 입력하면 목록)')
+                        continue
                 if line in ('quit', 'exit', 'q'):
                     return
                 if line in ('help', '?'):
@@ -671,6 +679,14 @@ def repl(parser):
         line = line.strip()
         if not line:
             continue
+        if line.startswith('/'):
+            line = line[1:].strip()
+            if not line:
+                print('명령: /' + ', /'.join(COMMANDS + ('reset', 'clear', 'quit', 'help')))
+                continue
+            if line.split()[0] not in COMMANDS + ('reset', 'clear', 'quit', 'exit', 'q', 'help'):
+                print(f'알 수 없는 명령: /{line.split()[0]}  (/만 입력하면 목록)')
+                continue
         if line in ('quit', 'exit', 'q'):
             return
         if line in ('help', '?'):
