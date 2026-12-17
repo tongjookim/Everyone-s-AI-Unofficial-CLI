@@ -36,6 +36,7 @@ struct Site {
     const char* answerJs;      // 답변 전용 JS (있으면 우선)
     const char* pullJs;        // 추출 전용 JS (shadow DOM 등, 비어 있으면 textSel/main)
     const char* msgJs;         // 질문/답변 구분 추출: "U|...\\nA|..." 형식 반환
+    const char* busyJs;        // 생성 중이면 '1', 아니면 '0' 반환 (완료 판정용, 선택)
 };
 
 static const Site SITES[] = {
@@ -46,7 +47,7 @@ static const Site SITES[] = {
      "   const role = parts[i] === '내가 입력한 메시지' ? 'U' : 'A';"
      "   const b = (parts[i + 1] || '').replace(/\\n\\s*(오전|오후) \\d+:\\d+\\s*$/, '').trim();"
      "   if (b) out.push(role + '|' + b.replace(/\\n+/g, ' ')); }"
-     " return out.join('\\n'); })()"},
+     " return out.join('\\n'); })()", ""},
     {"eeum",   "https://eeumcube.daum.net", "textarea.moai-composer__input",   "", "", ".aio-chat-list__content",
      "(() => { const msgs = [...document.querySelectorAll('.aio-chat-msg')]"
      ".filter((m) => !m.classList.contains('aio-chat-login-divider') && !m.classList.contains('aio-chat-msg--user'));"
@@ -58,7 +59,7 @@ static const Site SITES[] = {
      ".map((m) => { const role = m.classList.contains('aio-chat-msg--user') ? 'U' : 'A';"
      "  const b = m.querySelector('.aio-chat-msg__bubble') || m;"
      "  const t = b.innerText.replace(/\\n+/g, ' ').trim(); return t ? role + '|' + t : ''; })"
-     ".filter(Boolean).join('\\n'))()"},
+     ".filter(Boolean).join('\\n'))()", ""},
     {"toktok", "https://ai4all.kakao.com",  "textarea.chat-composer-input",    "button.chat-composer-send", "", "",
      "(() => { const h = document.querySelector('ai-chatkit'); const r = h && h.shadowRoot; if (!r) return '';"
      " const blocks = [...r.querySelectorAll('.chat_block.align_stretch')]; if (!blocks.length) return '';"
@@ -72,7 +73,9 @@ static const Site SITES[] = {
      ".map((e) => { const role = /user_bubble/.test((e.className || '').toString()) ? 'U' : 'A';"
      "  const t = e.innerText.replace(/^(AI Response|User Question)\\s*/, '').replace(/\\n+/g, ' ').trim();"
      "  return t ? role + '|' + t : ''; })"
-     ".filter(Boolean).join('\\n'); })()"},
+     ".filter(Boolean).join('\\n'); })()",
+     "(() => { const h = document.querySelector('ai-chatkit'); const r = h && h.shadowRoot; if (!r) return '0';"
+     " const stop = r.querySelector('.btn_stop'); return stop && !stop.classList.contains('hidden') ? '1' : '0'; })()"},
 };
 
 static const Site* find_site(const std::string& name) {
@@ -297,12 +300,20 @@ static bool is_timestamp_line(const std::string& l) {
            l.find(':') != std::string::npos && l.size() <= 12;
 }
 
+static bool is_ui_label(const std::string& l) {
+    static const char* labels[] = {"Share", "공유", "복사", "Copy", "좋아요", "싫어요", "더보기", "메뉴"};
+    for (const char* x : labels)
+        if (l == x) return true;
+    return false;
+}
+
 static std::string strip_trailing_meta(std::string text) {
     std::vector<std::string> lines;
     std::istringstream in(text);
     std::string l;
     while (std::getline(in, l)) lines.push_back(l);
-    while (!lines.empty() && (trim(lines.back()).empty() || is_timestamp_line(trim(lines.back()))))
+    while (!lines.empty() && (trim(lines.back()).empty() || is_timestamp_line(trim(lines.back())) ||
+                              is_ui_label(trim(lines.back()))))
         lines.pop_back();
     std::string out;
     for (auto& x : lines) out += x + "\n";
@@ -441,9 +452,17 @@ static int cmd_ask(const Site& site, const std::string& question) {
             std::cout << "." << std::flush;
         }
         if (cur != initial && !cur.empty() && cur == last) {
-            if (++stable >= 2) {  // 4초간 변화 없음 = 완료
-                answer = cur;
-                break;
+            if (++stable >= 2) {  // 4초간 변화 없음 + 생성 중 아님 = 완료
+                bool busy = false;
+                if (site.busyJs[0]) {
+                    std::string bs;
+                    if (!chrome_js(site, site.busyJs, bs)) busy = bs == "1";
+                }
+                if (!busy) {
+                    answer = cur;
+                    break;
+                }
+                stable = 0;
             }
         } else {
             stable = 0;
