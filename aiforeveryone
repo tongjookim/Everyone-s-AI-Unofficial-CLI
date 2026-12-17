@@ -1,0 +1,480 @@
+#!/usr/bin/env python3
+"""aiforeveryone - 이 Mac의 개인 자동화 작업 통합 CLI.
+
+서브커맨드:
+  docs        Documents 문서 분석 결과 (자주 쓰는 / 검토 필요)
+  widget      바탕화면 문서 위젯(HTML) 재생성
+  adot        에이닷올 대화 동기화 파일 확인 (--open 으로 열기)
+  gmail       Gmail 에이전트 최근 실행 요약 (--organize 로 즉시 실행)
+  monitor     Gmail 에이전트 상태 점검 + 알림
+  status      전체 구성요소 상태 한눈에
+  ask         로컬 모델에 한 번 질문
+  model       모델 목록/선택
+  web         웹 브리지(adot/eeum/toktok)
+  browser     CLI 전용 텍스트 브라우저 (URL 열기)
+
+인자 없이 실행:
+  aiforeveryone     프롬프트 입력창 (명령 입력 또는 로컬 모델과 대화)
+"""
+import argparse, codecs, html, html.parser, json, os, re, sqlite3, subprocess, sys, time, urllib.parse, urllib.request
+
+BASE = '/Users/kimtongjoo'
+BIN = BASE + '/.openclaw/bin'
+DOCW = BIN + '/document-widget.py'
+MONITOR = BIN + '/gmail-agent-monitor.sh'
+GMAIL = BASE + '/.openclaw/workspace/bin/gmail'
+GLOG = BASE + '/.openclaw/tmp/gmail-organize.log'
+GREPORT = BASE + '/.openclaw/workspace/gmail-report.md'
+GDB = BASE + '/.openclaw/state/openclaw.sqlite'
+ADOT_SYNC = BASE + '/Documents/문서/md/에이닷올-대화-동기화.md'
+WIDGET = BASE + '/Desktop/문서-위젯.html'
+HCONFIG = BASE + '/.openclaw/aiforeveryone.json'
+MODEL_DEFAULT = 'qwen/qwen3-4b-2507'
+ADOT_BIN = '/usr/local/bin/adot'
+
+
+def _load_cfg():
+    # 이전 이름(modooai/harness)의 설정 파일도 이어서 읽는다
+    for p in (HCONFIG, BASE + '/.openclaw/modooai.json', BASE + '/.openclaw/harness.json'):
+        try:
+            return json.load(open(p))
+        except Exception:
+            continue
+    return {}
+
+
+def _save_cfg(cfg):
+    with open(HCONFIG, 'w') as f:
+        json.dump(cfg, f, ensure_ascii=False, indent=1)
+
+
+def current_model():
+    return _load_cfg().get('model') or MODEL_DEFAULT
+
+
+def short_model(m):
+    return 'adot' if m == 'adot' else m.split('/')[-1]
+
+
+def available_models():
+    try:
+        with urllib.request.urlopen('http://127.0.0.1:1234/v1/models', timeout=3) as r:
+            return [m['id'] for m in json.loads(r.read()).get('data', [])]
+    except Exception:
+        return []
+
+
+def fmt_age(sec):
+    if sec < 3600:
+        return f'{int(sec // 60)}분 전'
+    if sec < 86400:
+        return f'{int(sec // 3600)}시간 전'
+    return f'{int(sec // 86400)}일 전'
+
+
+def file_age(path):
+    try:
+        return time.time() - os.stat(path).st_mtime
+    except OSError:
+        return None
+
+
+def lmstudio_ok():
+    try:
+        with urllib.request.urlopen('http://127.0.0.1:1234/v1/models', timeout=3) as r:
+            return r.status == 200
+    except Exception:
+        return False
+
+
+def cmd_docs(args):
+    out = subprocess.run([sys.executable, DOCW, '--json', '--limit', str(args.limit)],
+                         capture_output=True, text=True, check=True).stdout
+    d = json.loads(out)
+    print(f'📄 Documents 분석 · 문서 {d["total"]}개 · {time.strftime("%H:%M:%S")} 기준\n')
+    print('⭐ 자주 쓰는 문서')
+    if not d['frequent']:
+        print('   (최근 30일 사용 기록 없음)')
+    for f in d['frequent']:
+        print(f'   {fmt_age(f["age_use"]):>8}  {f["name"]}')
+    print('\n🔍 검토가 필요한 문서')
+    if not d['review']:
+        print('   (검토 대상 없음)')
+    for f in d['review']:
+        print(f'   {fmt_age(f["age_mod"]):>8}  {f["name"]}  [{", ".join(f["reasons"])}]')
+
+
+def cmd_widget(args):
+    r = subprocess.run([sys.executable, DOCW], capture_output=True, text=True)
+    print(r.stdout.strip() or r.stderr.strip())
+    if args.open:
+        subprocess.run(['open', WIDGET])
+
+
+def cmd_web(args):
+    os.execv('/usr/local/bin/webbridge', ['webbridge'] + args.rest)
+
+
+def cmd_adot(args):
+    rest = getattr(args, 'rest', [])
+    if rest and rest[0] in ('check', 'login', 'pull', 'ask'):
+        os.execv('/usr/local/bin/adot', ['adot'] + rest)
+    age = file_age(ADOT_SYNC)
+    if age is None:
+        sys.exit(f'동기화 파일 없음: {ADOT_SYNC}\n(adot-sync-watch 자동화가 15분마다 갱신합니다)')
+    size = os.path.getsize(ADOT_SYNC)
+    print(f'📎 {ADOT_SYNC}')
+    print(f'   {size}B · 마지막 동기화 {fmt_age(age)}\n')
+    lines = [l for l in open(ADOT_SYNC, errors='replace').read().splitlines() if l.strip()]
+    for l in lines[:args.lines]:
+        print('   ' + l[:110])
+    if len(lines) > args.lines:
+        print(f'   … ({len(lines) - args.lines}줄 더)')
+    if args.open:
+        subprocess.run(['open', ADOT_SYNC])
+
+
+def cmd_gmail(args):
+    if args.organize:
+        cmd = [GMAIL, 'organize'] + (['--dry-run'] if args.dry_run else [])
+        subprocess.run(cmd)
+        return
+    print('📧 Gmail 에이전트')
+    age = file_age(GLOG)
+    print(f'   로그: {GLOG} ({fmt_age(age) if age is not None else "없음"})')
+    try:
+        tail = [l for l in open(GLOG, errors='replace').read().splitlines() if l.strip()][-args.lines:]
+        for l in tail:
+            print('   ' + l[:130])
+    except OSError:
+        print('   (로그 없음)')
+    age = file_age(GREPORT)
+    if age is not None:
+        print(f'\n   리포트: {GREPORT} ({fmt_age(age)})')
+        for l in open(GREPORT, errors='replace').read().splitlines()[:4]:
+            print('   ' + l[:110])
+
+
+def cmd_monitor(args):
+    r = subprocess.run(['/bin/sh', MONITOR], capture_output=True, text=True)
+    print(r.stdout.strip() or '(이상 없음)')
+    log = BASE + '/.openclaw/logs/gmail-agent-monitor.log'
+    try:
+        print('   마지막 점검 기록: ' + open(log, errors='replace').read().splitlines()[-1])
+    except (OSError, IndexError):
+        pass
+
+
+def cmd_status(args):
+    print('🩺 aiforeveryone status\n')
+    ok = lmstudio_ok()
+    print(f'  LM Studio (127.0.0.1:1234)  {"✅ 정상" if ok else "❌ 응답 없음"}')
+    print(f'  선택 모델          {current_model()}')
+    try:
+        con = sqlite3.connect(f'file:{GDB}?mode=ro', uri=True)
+        for name, st in con.execute(
+                "SELECT name, json_extract(state_json,'$.lastRunStatus') FROM cron_jobs "
+                "WHERE name IN ('gmail-organize','gmail-sweep-tabs') ORDER BY name"):
+            print(f'  크론 {name:<18} {"✅" if st == "ok" else "⚠️"} {st}')
+        con.close()
+    except Exception as e:
+        print(f'  크론 상태 조회 실패: {e}')
+    for label, path in (('문서 위젯', WIDGET), ('에이닷 동기화', ADOT_SYNC),
+                        ('Gmail 로그', GLOG), ('모니터 로그', BASE + '/.openclaw/logs/gmail-agent-monitor.log')):
+        age = file_age(path)
+        print(f'  {label:<14} {"✅" if age is not None and age < 86400 else "⚠️"} '
+              f'{fmt_age(age) if age is not None else "없음"}')
+    # Übersicht 데스크톱 위젯 프로세스 (pgrep은 이 환경에서 불가 → ps 사용)
+    r = subprocess.run(['ps', 'aux'], capture_output=True, text=True)
+    running = any('bersicht.app/Contents/MacOS' in l for l in r.stdout.splitlines())
+    print(f'  Übersicht 위젯  {"✅ 실행 중" if running else "⚠️ 꺼져 있음"}')
+
+
+LLM_URL = 'http://127.0.0.1:1234/v1/chat/completions'
+LLM_MODEL = 'qwen/qwen3-4b-2507'
+
+
+def ask_local(prompt, history):
+    """선택된 모델(로컬 LM Studio 또는 adot 브리지)에 프롬프트 전달."""
+    model = current_model()
+    if model == 'adot':
+        # 에이닷올은 자체 화면 흐름이 있으므로 출력을 그대로 보여준다 (문맥은 adot 쪽이 유지)
+        subprocess.run([ADOT_BIN, 'ask', prompt])
+        return ''
+    history.append({'role': 'user', 'content': prompt})
+    payload = {'model': model, 'messages': history, 'temperature': 0.3, 'max_tokens': 800}
+    req = urllib.request.Request(LLM_URL, data=json.dumps(payload).encode(),
+                                 headers={'Content-Type': 'application/json'})
+    try:
+        with urllib.request.urlopen(req, timeout=180) as r:
+            reply = json.loads(r.read())['choices'][0]['message']['content'].strip()
+    except Exception as e:
+        history.pop()
+        return f'⚠️ 로컬 모델 오류: {e}\n   (LM Studio 상태 확인: aiforeveryone status)'
+    history.append({'role': 'assistant', 'content': reply})
+    del history[:-12]
+    return reply
+
+
+def cmd_ask(args):
+    r = ask_local(' '.join(args.text), [])
+    if r:
+        print(r)
+
+
+def cmd_model(args):
+    models = ['adot'] + available_models()
+    cur = current_model()
+    if not args.id:
+        print('사용 가능한 모델 (* = 현재 선택):')
+        for m in models:
+            print(('  * ' if m == cur else '    ') + m)
+        if cur not in models:
+            print(f'  * {cur} (목록에 없음 - LM Studio 미실행일 수 있음)')
+        return
+    cfg = _load_cfg()
+    cfg['model'] = args.id
+    _save_cfg(cfg)
+    print(f'모델 선택: {args.id}')
+
+
+_BSKIP = {'script', 'style', 'noscript', 'template', 'svg'}
+_BBLOCK = {'p', 'div', 'br', 'li', 'tr', 'h1', 'h2', 'h3', 'h4', 'h5', 'h6',
+           'section', 'article', 'header', 'footer', 'pre', 'blockquote', 'ul', 'ol', 'table'}
+
+
+class _TextExtract(html.parser.HTMLParser):
+    """HTML → 터미널 텍스트(실시간 스트리밍) + 링크 수집."""
+    def __init__(self, write):
+        super().__init__(convert_charrefs=True)
+        self.write = write
+        self.skip = 0
+        self.links = []
+        self.title = ''
+        self._in_title = False
+        self._href = None
+        self._ltxt = []
+
+    def handle_starttag(self, tag, attrs):
+        if tag in _BSKIP:
+            self.skip += 1
+        elif tag == 'title':
+            self._in_title = True
+        elif tag in _BBLOCK:
+            self.write('\n')
+        elif tag == 'a':
+            href = dict(attrs).get('href')
+            if href and not href.startswith(('javascript:', '#')):
+                self._href = href
+                self._ltxt = []
+
+    def handle_endtag(self, tag):
+        if tag in _BSKIP:
+            self.skip = max(0, self.skip - 1)
+        elif tag == 'title':
+            self._in_title = False
+        elif tag == 'a' and self._href:
+            self.links.append((self._href, ' '.join(''.join(self._ltxt).split())[:60]))
+            self._href = None
+        elif tag in _BBLOCK:
+            self.write('\n')
+
+    def handle_data(self, data):
+        if self.skip:
+            return
+        if self._in_title:
+            self.title += data
+            return
+        if self._href is not None:
+            self._ltxt.append(data)
+        self.write(data)
+
+
+def _stream_write(s):
+    sys.stdout.write(s)
+    sys.stdout.flush()
+
+
+def _ssl_ctx():
+    import ssl
+    try:
+        import certifi
+        return ssl.create_default_context(cafile=certifi.where())
+    except ImportError:
+        pass
+    if os.path.exists('/etc/ssl/cert.pem'):
+        return ssl.create_default_context(cafile='/etc/ssl/cert.pem')
+    return ssl.create_default_context()
+
+
+def render_page(url):
+    """URL 을 가져와 실시간으로 텍스트 출력. (links, title, final_url) 반환."""
+    req = urllib.request.Request(url, headers={'User-Agent': 'aiforeveryone-cli-browser/1.0'})
+    with urllib.request.urlopen(req, timeout=30, context=_ssl_ctx()) as r:
+        ctype = r.headers.get_content_type()
+        cs = r.headers.get_content_charset() or 'utf-8'
+        try:
+            dec = codecs.getincrementaldecoder(cs)(errors='replace')
+        except LookupError:
+            dec = codecs.getincrementaldecoder('utf-8')(errors='replace')
+        if ctype == 'text/html':
+            parser = _TextExtract(_stream_write)
+            for chunk in iter(lambda: r.read(8192), b''):
+                parser.feed(dec.decode(chunk))
+            parser.feed(dec.decode(b'', final=True))
+            parser.close()
+            return parser.links, parser.title, r.geturl()
+        for chunk in iter(lambda: r.read(8192), b''):
+            _stream_write(dec.decode(chunk))
+        _stream_write(dec.decode(b'', final=True))
+        return [], '', r.geturl()
+
+
+def cmd_browser(args):
+    url = args.url
+    if not url.startswith(('http://', 'https://')):
+        url = 'https://' + url
+    hist = []
+    while True:
+        print(f'\n🌐 {url}')
+        print('─' * 64)
+        try:
+            links, title, final = render_page(url)
+        except Exception as e:
+            print(f'\n⚠️ 페이지 로드 실패: {e}')
+            links, title, final = [], '', url
+        print('\n' + '─' * 64)
+        if title.strip():
+            print(f'📄 {title.strip()}')
+        for i, (href, text) in enumerate(links[:25], 1):
+            print(f'  [{i}] {text or href}')
+        if len(links) > 25:
+            print(f'  … 링크 {len(links) - 25}개 더')
+        try:
+            cmd = input('[browser] 번호 | u URL | b 뒤로 | r 새로고침 | q 종료 > ').strip()
+        except (EOFError, KeyboardInterrupt):
+            print()
+            return
+        if cmd in ('q', 'quit', 'exit'):
+            return
+        if cmd == 'b':
+            if hist:
+                url = hist.pop()
+        elif cmd == 'r':
+            pass
+        elif cmd.startswith('u '):
+            nu = cmd[2:].strip()
+            if nu:
+                hist.append(url)
+                url = nu if nu.startswith(('http://', 'https://')) else 'https://' + nu
+        elif cmd.isdigit() and 1 <= int(cmd) <= len(links):
+            hist.append(url)
+            url = urllib.parse.urljoin(final, links[int(cmd) - 1][0])
+
+
+COMMANDS = ('docs', 'widget', 'adot', 'web', 'browser', 'gmail', 'monitor', 'status', 'ask', 'model')
+
+
+def repl(parser):
+    """프롬프트 입력창: 서브커맨드 또는 로컬 모델과의 자유 대화."""
+    import shlex
+    print('aiforeveryone 프롬프트 입력창')
+    print('  명령: ' + ', '.join(COMMANDS) + '  ·  일반 텍스트는 선택된 모델에 질문 (model 명령으로 변경)')
+    print('  대화 초기화: clear 또는 reset [web]  ·  종료: quit 또는 Ctrl-D\n')
+    history = []
+    while True:
+        try:
+            line = input(f'aiforeveryone[{short_model(current_model())}]> ')
+        except (EOFError, KeyboardInterrupt):
+            print()
+            return
+        line = line.strip()
+        if not line:
+            continue
+        if line in ('quit', 'exit', 'q'):
+            return
+        if line in ('help', '?'):
+            parser.print_help()
+            continue
+        if line == 'clear' or line == 'reset' or line.startswith('reset '):
+            history.clear()
+            parts = line.split()
+            print('(대화 문맥 초기화)')
+            if len(parts) > 1 and parts[1] == 'web':
+                sites = parts[2:] or ['eeum', 'toktok']  # adot은 동기화 대상 보호를 위해 기본 제외
+                for site in sites:
+                    try:
+                        r = subprocess.run(['/usr/local/bin/webbridge', site, 'new'],
+                                           capture_output=True, text=True, timeout=60)
+                        print('  ' + ((r.stdout or r.stderr).strip() or f'{site}: 완료'))
+                    except Exception as e:
+                        print(f'  {site}: 오류 {e}')
+            continue
+        toks = shlex.split(line)
+        if toks[0] in COMMANDS:
+            try:
+                args = parser.parse_args(toks)
+                args.fn(args)
+            except SystemExit:
+                pass  # argparse가 이미 사용법/오류를 출력함
+        else:
+            ans = ask_local(line, history)
+            if ans:
+                print(ans)
+
+
+def main():
+    ap = argparse.ArgumentParser(prog='aiforeveryone', description='개인 자동화 작업 통합 CLI (인자 없이 실행하면 프롬프트 입력창)')
+    sub = ap.add_subparsers(dest='cmd', required=True)
+    p = sub.add_parser('docs', help='문서 분석 결과 출력')
+    p.add_argument('--limit', type=int, default=8)
+    p.set_defaults(fn=cmd_docs)
+
+    p = sub.add_parser('widget', help='바탕화면 문서 위젯 재생성')
+    p.add_argument('--open', action='store_true')
+    p.set_defaults(fn=cmd_widget)
+
+    p = sub.add_parser('adot', help='에이닷올: 동기화 파일 확인 또는 브라우저 브리지(check/login/pull/ask)')
+    p.add_argument('--lines', type=int, default=12)
+    p.add_argument('--open', action='store_true')
+    p.add_argument('rest', nargs=argparse.REMAINDER,
+                   help='adot 브리지에 그대로 전달: check | login [--open] | pull [--out F] | ask "질문"')
+    p.set_defaults(fn=cmd_adot)
+
+    p = sub.add_parser('gmail', help='Gmail 에이전트 요약/실행')
+    p.add_argument('--organize', action='store_true', help='지금 정리 작업 실행')
+    p.add_argument('--dry-run', action='store_true')
+    p.add_argument('--lines', type=int, default=8)
+    p.set_defaults(fn=cmd_gmail)
+
+    p = sub.add_parser('monitor', help='Gmail 에이전트 상태 점검')
+    p.set_defaults(fn=cmd_monitor)
+
+    p = sub.add_parser('status', help='전체 상태 요약')
+    p.set_defaults(fn=cmd_status)
+
+    p = sub.add_parser('ask', help='로컬 모델에 한 번 질문')
+    p.add_argument('text', nargs='+', help='질문 내용')
+    p.set_defaults(fn=cmd_ask)
+
+    p = sub.add_parser('web', help='웹 브리지: web <site> check|pull|ask|login (site: adot|eeum|toktok)')
+    p.add_argument('rest', nargs=argparse.REMAINDER)
+    p.set_defaults(fn=cmd_web)
+
+    p = sub.add_parser('browser', help='CLI 전용 텍스트 브라우저')
+    p.add_argument('url')
+    p.set_defaults(fn=cmd_browser)
+
+    p = sub.add_parser('model', help='모델 목록/선택 (로컬 LM Studio + adot)')
+    p.add_argument('id', nargs='?', help='선택할 모델 id (생략 시 목록)')
+    p.set_defaults(fn=cmd_model)
+
+    if len(sys.argv) == 1:
+        repl(ap)
+        return
+    args = ap.parse_args()
+    args.fn(args)
+
+
+if __name__ == '__main__':
+    main()
