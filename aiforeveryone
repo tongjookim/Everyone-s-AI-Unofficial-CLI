@@ -30,7 +30,10 @@ ADOT_SYNC = BASE + '/Documents/문서/md/에이닷올-대화-동기화.md'
 WIDGET = BASE + '/Desktop/문서-위젯.html'
 HCONFIG = BASE + '/.openclaw/aiforeveryone.json'
 MODEL_DEFAULT = 'qwen/qwen3-4b-2507'
-ADOT_BIN = '/usr/local/bin/adot'
+ADOT_BIN = '/usr/local/bin/webbridge'
+# 웹 AI를 '모델'처럼 선택할 수 있게 하는 백엔드 (webbridge 사이트 이름)
+WEB_MODELS = ('adot', 'eeum', 'toktok')
+WEB_MODEL_NAMES = {'adot': '에이닷올', 'eeum': '이음큐브', 'toktok': '톡톡박사'}
 
 
 def _load_cfg():
@@ -53,7 +56,7 @@ def current_model():
 
 
 def short_model(m):
-    return 'adot' if m == 'adot' else m.split('/')[-1]
+    return m if m in WEB_MODELS else m.split('/')[-1]
 
 
 def available_models():
@@ -117,8 +120,8 @@ def cmd_web(args):
 
 def cmd_adot(args):
     rest = getattr(args, 'rest', [])
-    if rest and rest[0] in ('check', 'login', 'pull', 'ask'):
-        os.execv('/usr/local/bin/adot', ['adot'] + rest)
+    if rest and rest[0] in ('check', 'login', 'pull', 'ask', 'new'):
+        os.execv(ADOT_BIN, [ADOT_BIN, 'adot'] + rest)
     age = file_age(ADOT_SYNC)
     if age is None:
         sys.exit(f'동기화 파일 없음: {ADOT_SYNC}\n(adot-sync-watch 자동화가 15분마다 갱신합니다)')
@@ -197,9 +200,9 @@ LLM_MODEL = 'qwen/qwen3-4b-2507'
 def ask_local(prompt, history):
     """선택된 모델(로컬 LM Studio 또는 adot 브리지)에 프롬프트 전달."""
     model = current_model()
-    if model == 'adot':
-        # 에이닷올은 자체 화면 흐름이 있으므로 출력을 그대로 보여준다 (문맥은 adot 쪽이 유지)
-        subprocess.run([ADOT_BIN, 'ask', prompt])
+    if model in WEB_MODELS:
+        # 웹 AI는 자체 화면 흐름이 있으므로 출력을 그대로 보여준다 (문맥은 해당 서비스가 유지)
+        subprocess.run([ADOT_BIN, model, 'ask', prompt])
         return ''
     history.append({'role': 'user', 'content': prompt})
     payload = {'model': model, 'messages': history, 'temperature': 0.3, 'max_tokens': 800}
@@ -223,12 +226,13 @@ def cmd_ask(args):
 
 
 def cmd_model(args):
-    models = ['adot'] + available_models()
+    models = list(WEB_MODELS) + available_models()
     cur = current_model()
     if not args.id:
         print('사용 가능한 모델 (* = 현재 선택):')
         for m in models:
-            print(('  * ' if m == cur else '    ') + m)
+            name = f' ({WEB_MODEL_NAMES[m]})' if m in WEB_MODELS else ''
+            print(('  * ' if m == cur else '    ') + m + name)
         if cur not in models:
             print(f'  * {cur} (목록에 없음 - LM Studio 미실행일 수 있음)')
         return
