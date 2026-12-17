@@ -30,14 +30,20 @@ struct Site {
     const char* name;
     const char* urlPrefix;
     const char* inputSel;
-    const char* sendSel;  // 비어 있으면 Enter 키 전송
-    const char* answerMarker;  // 비어 있으면 before/after diff 로 답변 추출
+    const char* sendSel;      // 비어 있으면 Enter 키 전송
+    const char* answerMarker;  // 마커 기반 답변 추출 (비어 있으면 diff)
+    const char* textSel;       // 추출 범위 (비어 있으면 main)
+    const char* answerJs;      // 답변 전용 JS (있으면 우선)
 };
 
 static const Site SITES[] = {
-    {"adot",   "https://all.adot.ai",      "textarea.modu-chat-input__field", "button.modu-chat-input__send", "응답된 메시지"},
-    {"eeum",   "https://eeumcube.daum.net", "textarea.moai-composer__input",   "", ""},
-    {"toktok", "https://ai4all.kakao.com",  "textarea.chat-composer-input",    "", ""},
+    {"adot",   "https://all.adot.ai",      "textarea.modu-chat-input__field", "button.modu-chat-input__send", "응답된 메시지", "", ""},
+    {"eeum",   "https://eeumcube.daum.net", "textarea.moai-composer__input",   "", "", ".aio-chat-list__content",
+     "(() => { const msgs = [...document.querySelectorAll('.aio-chat-msg')]"
+     ".filter((m) => !m.classList.contains('aio-chat-login-divider') && !m.classList.contains('aio-chat-msg--user'));"
+     " if (!msgs.length) return ''; const last = msgs[msgs.length - 1];"
+     " const b = last.querySelector('.aio-chat-msg__bubble') || last; return b.innerText; })()"},
+    {"toktok", "https://ai4all.kakao.com",  "textarea.chat-composer-input",    "", "", "", ""},
 };
 
 static const Site* find_site(const std::string& name) {
@@ -155,15 +161,24 @@ static const char* JS_TITLE = "document.title";
 
 static const char* JS_LOGIN_STATE =
     "(() => {"
+    " const text = document.body.innerText || '';"
+    " const needLogin = /로그인이 필요|로그인하고|로그인 후|대화 횟수를 모두 사용/.test(text);"
+    " const loginBtn = [...document.querySelectorAll('a,button')].some(el =>"
+    "   el.offsetParent !== null && /^(로그인|sign in|login)/i.test((el.innerText || '').trim()));"
     " const input = [...document.querySelectorAll('textarea')].some(t => t.offsetParent !== null);"
-    " const loginish = [...document.querySelectorAll('a,button')].some(el =>"
-    "   /로그인|login|sign in/i.test((el.innerText || '') + ' ' + (el.getAttribute('href') || '')));"
-    " return (input ? 'IN' : (loginish ? 'OUT' : 'UNKNOWN')) + '|' + location.href;"
+    " if (needLogin) return 'OUT|' + location.href;"
+    " if (input && !loginBtn) return 'IN|' + location.href;"
+    " if (loginBtn && !input) return 'OUT|' + location.href;"
+    " return 'UNKNOWN|' + location.href;"
     "})()";
 
-static const char* JS_PULL =
-    "(() => { const m = document.querySelector('main') || document.body;"
-    " return m.innerText; })()";
+static std::string js_pull(const Site& site) {
+    std::ostringstream s;
+    s << "(() => { const el = ";
+    if (site.textSel[0]) s << "document.querySelector('" << site.textSel << "') || ";
+    s << "document.querySelector('main') || document.body; return el.innerText; })()";
+    return s.str();
+}
 
 static std::string js_send(const Site& site, const std::string& question) {
     std::ostringstream s;
@@ -272,6 +287,7 @@ static std::string strip_trailing_meta(std::string text) {
 // - 마커 사이트(에이닷올): 마지막 마커 이후
 // - 그 외: 전송 전 텍스트(before)와의 공통 접두부를 제외한 새 텍스트
 static std::string js_poll(const Site& site, const std::string& before) {
+    if (site.answerJs[0]) return site.answerJs;  // 사이트 전용 답변 추출
     std::ostringstream s;
     s << "(() => {\n"
       << "  const m = document.querySelector('main') || document.body;\n"
@@ -309,7 +325,7 @@ static int cmd_check(const Site& site) {
 
 static int cmd_pull(const Site& site, const std::string& out_path) {
     std::string text;
-    if (chrome_js(site, JS_PULL, text)) return 1;
+    if (chrome_js(site, js_pull(site), text)) return 1;
     if (out_path.empty()) {
         std::cout << text << "\n";
     } else {
@@ -326,7 +342,7 @@ static int cmd_pull(const Site& site, const std::string& out_path) {
 
 static int cmd_ask(const Site& site, const std::string& question) {
     std::string before;
-    if (chrome_js(site, JS_PULL, before)) return 1;
+    if (chrome_js(site, js_pull(site), before)) return 1;
     std::string out;
     if (chrome_js(site, js_send(site, question), out)) return 1;
     if (out != "SENT") {
