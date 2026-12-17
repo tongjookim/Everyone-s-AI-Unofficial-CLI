@@ -34,16 +34,45 @@ struct Site {
     const char* answerMarker;  // 마커 기반 답변 추출 (비어 있으면 diff)
     const char* textSel;       // 추출 범위 (비어 있으면 main)
     const char* answerJs;      // 답변 전용 JS (있으면 우선)
+    const char* pullJs;        // 추출 전용 JS (shadow DOM 등, 비어 있으면 textSel/main)
+    const char* msgJs;         // 질문/답변 구분 추출: "U|...\\nA|..." 형식 반환
 };
 
 static const Site SITES[] = {
-    {"adot",   "https://all.adot.ai",      "textarea.modu-chat-input__field", "button.modu-chat-input__send", "응답된 메시지", "", ""},
+    {"adot",   "https://all.adot.ai",      "textarea.modu-chat-input__field", "button.modu-chat-input__send", "응답된 메시지", "", "", "",
+     "(() => { const t = (document.querySelector('main') || document.body).innerText;"
+     " const parts = t.split(/(내가 입력한 메시지|응답된 메시지)/); const out = [];"
+     " for (let i = 1; i + 1 < parts.length; i += 2) {"
+     "   const role = parts[i] === '내가 입력한 메시지' ? 'U' : 'A';"
+     "   const b = (parts[i + 1] || '').replace(/\\n\\s*(오전|오후) \\d+:\\d+\\s*$/, '').trim();"
+     "   if (b) out.push(role + '|' + b.replace(/\\n+/g, ' ')); }"
+     " return out.join('\\n'); })()"},
     {"eeum",   "https://eeumcube.daum.net", "textarea.moai-composer__input",   "", "", ".aio-chat-list__content",
      "(() => { const msgs = [...document.querySelectorAll('.aio-chat-msg')]"
      ".filter((m) => !m.classList.contains('aio-chat-login-divider') && !m.classList.contains('aio-chat-msg--user'));"
      " if (!msgs.length) return ''; const last = msgs[msgs.length - 1];"
-     " const b = last.querySelector('.aio-chat-msg__bubble') || last; return b.innerText; })()"},
-    {"toktok", "https://ai4all.kakao.com",  "textarea.chat-composer-input",    "", "", "", ""},
+     " const b = last.querySelector('.aio-chat-msg__bubble') || last; return b.innerText; })()",
+     "",
+     "(() => [...document.querySelectorAll('.aio-chat-msg')]"
+     ".filter((m) => !m.classList.contains('aio-chat-login-divider'))"
+     ".map((m) => { const role = m.classList.contains('aio-chat-msg--user') ? 'U' : 'A';"
+     "  const b = m.querySelector('.aio-chat-msg__bubble') || m;"
+     "  const t = b.innerText.replace(/\\n+/g, ' ').trim(); return t ? role + '|' + t : ''; })"
+     ".filter(Boolean).join('\\n'))()"},
+    {"toktok", "https://ai4all.kakao.com",  "textarea.chat-composer-input",    "button.chat-composer-send", "", "",
+     "(() => { const h = document.querySelector('ai-chatkit'); const r = h && h.shadowRoot; if (!r) return '';"
+     " const blocks = [...r.querySelectorAll('.chat_block.align_stretch')]; if (!blocks.length) return '';"
+     " return blocks[blocks.length - 1].innerText.replace(/^AI Response\\s*/, ''); })()",
+     "(() => { const h = document.querySelector('ai-chatkit'); const r = h && h.shadowRoot;"
+     " const el = r ? (r.querySelector('.chat_thread') || r) : (document.querySelector('main') || document.body);"
+     " return el.innerText; })()",
+     "(() => { const h = document.querySelector('ai-chatkit'); const r = h && h.shadowRoot; if (!r) return '';"
+     " return [...r.querySelectorAll('.chat_block')]"
+     ".filter((e) => /user_bubble|align_stretch/.test((e.className || '').toString()))"
+     ".map((e) => { const role = /user_bubble/.test((e.className || '').toString()) ? 'U' : 'A';"
+     "  const t = e.innerText.replace(/^(AI Response|User Question)\\s*/, '').replace(/\\n+/g, ' ').trim();"
+     "  return t ? role + '|' + t : ''; })"
+     ".filter(Boolean).join('\\n'); })()"},
 };
 
 static const Site* find_site(const std::string& name) {
@@ -173,6 +202,7 @@ static const char* JS_LOGIN_STATE =
     "})()";
 
 static std::string js_pull(const Site& site) {
+    if (site.pullJs[0]) return site.pullJs;  // shadow DOM 등 사이트 전용 추출
     std::ostringstream s;
     s << "(() => { const el = ";
     if (site.textSel[0]) s << "document.querySelector('" << site.textSel << "') || ";
@@ -386,14 +416,30 @@ static int cmd_ask(const Site& site, const std::string& question) {
     if (!chrome_js_wait_once(site, pollJs, 1, res))
         initial = res.size() > 2 ? res.substr(2) : "";
 
-    std::string last = initial, answer;
+    std::string last = initial, answer, shown;
     int stable = 0, elapsed = 0;
     while (elapsed < max_secs) {
         if (chrome_js_wait_once(site, pollJs, 2, res)) return 1;
         elapsed += 2;
         bool changed = res.rfind("C|", 0) == 0;
         std::string cur = res.size() > 2 ? res.substr(2) : "";
-        std::cout << (changed ? "·" : ".") << std::flush;
+        // 실시간 스트리밍: 자라난 부분만 이어서 출력 (질문 에코는 제외)
+        std::string view = cur;
+        if (!site.answerMarker[0]) {
+            size_t q = view.find(question);
+            if (q != std::string::npos && q < 200) view = view.substr(q + question.size());
+        }
+        if (!view.empty() && cur != initial) {
+            if (view.rfind(shown, 0) == 0 && view.size() > shown.size()) {
+                std::cout << view.substr(shown.size()) << std::flush;
+                shown = view;
+            } else if (view != shown) {
+                std::cout << "\n-----\n" << view << std::flush;
+                shown = view;
+            }
+        } else if (!changed) {
+            std::cout << "." << std::flush;
+        }
         if (cur != initial && !cur.empty() && cur == last) {
             if (++stable >= 2) {  // 4초간 변화 없음 = 완료
                 answer = cur;
@@ -408,8 +454,7 @@ static int cmd_ask(const Site& site, const std::string& question) {
 
     if (answer.empty()) {
         if (!last.empty() && last != initial) {
-            std::cout << "\n(부분 응답 - 아직 생성 중일 수 있습니다)\n"
-                      << strip_trailing_meta(last) << "\n";
+            std::cout << "\n(부분 응답 - 아직 생성 중일 수 있습니다)\n";
         } else {
             std::cerr << "응답이 완료되지 않았습니다 (시간 초과 또는 응답 없음).\n";
         }
@@ -420,7 +465,11 @@ static int cmd_ask(const Site& site, const std::string& question) {
         if (q != std::string::npos && q < 200) answer = answer.substr(q + question.size());
     }
     answer = strip_trailing_meta(answer);
-    std::cout << "\n" << answer << "\n";
+    // 스트리밍에서 아직 못 보여준 꼬리만 마저 출력
+    if (answer.rfind(shown, 0) == 0 && answer.size() > shown.size())
+        std::cout << answer.substr(shown.size()) << "\n";
+    else if (answer != shown)
+        std::cout << "\n" << answer << "\n";
     return 0;
 }
 
@@ -429,6 +478,21 @@ static int cmd_new(const Site& site) {
     if (chrome_js(site, JS_NEW_CHAT, out)) return 1;
     std::cout << "[" << site.name << "] " << out << "\n";
     return out == "NEW_CHAT_CLICKED" ? 0 : 1;
+}
+
+// 질문/답변을 구분해 출력
+static int cmd_chat(const Site& site) {
+    std::string out;
+    if (chrome_js(site, site.msgJs, out)) return 1;
+    std::istringstream in(out);
+    std::string line;
+    while (std::getline(in, line)) {
+        if (line.rfind("U|", 0) == 0)
+            std::cout << "👤 질문: " << line.substr(2) << "\n";
+        else if (line.rfind("A|", 0) == 0)
+            std::cout << "🤖 답변: " << line.substr(2) << "\n";
+    }
+    return 0;
 }
 
 static int cmd_cookies(const Site& site) {
@@ -488,6 +552,7 @@ int main(int argc, char** argv) {
     std::string cmd = argv[argi++];
     if (cmd == "check") return cmd_check(*site);
     if (cmd == "new") return cmd_new(*site);
+    if (cmd == "chat") return cmd_chat(*site);
     if (cmd == "cookies") return cmd_cookies(*site);
     if (cmd == "pull") {
         std::string out_path;

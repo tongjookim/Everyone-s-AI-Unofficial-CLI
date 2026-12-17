@@ -121,7 +121,7 @@ def cmd_web(args):
 
 def cmd_adot(args):
     rest = getattr(args, 'rest', [])
-    if rest and rest[0] in ('check', 'login', 'pull', 'ask', 'new', 'cookies'):
+    if rest and rest[0] in ('check', 'login', 'pull', 'ask', 'new', 'cookies', 'chat'):
         os.execv(ADOT_BIN, [ADOT_BIN, 'adot'] + rest)
     age = file_age(ADOT_SYNC)
     if age is None:
@@ -265,6 +265,41 @@ def cmd_model(args):
     print(f'모델 선택: {args.id}')
 
 
+def _import_cookies(site):
+    """브라우저(Chrome) 탭의 쿠키를 CLI 쿠키 저장소로 가져온다."""
+    r = subprocess.run([ADOT_BIN, site, 'cookies'], capture_output=True, text=True, timeout=60)
+    if r.returncode != 0:
+        return (r.stderr or 'webbridge 실패').strip()
+    host, _, cookie_str = r.stdout.strip().partition('|')
+    if not cookie_str:
+        return f'{host}: 공유 가능한 쿠키 없음 (HttpOnly 쿠키는 브라우저 JS로 읽을 수 없음)'
+    import http.cookiejar
+    jar = _cookie_jar()
+    added = 0
+    for pair in cookie_str.split('; '):
+        if '=' not in pair:
+            continue
+        name, val = pair.split('=', 1)
+        jar.set_cookie(http.cookiejar.Cookie(
+            version=0, name=name, value=val, port=None, port_spec=None,
+            domain=host, path='/', secure=False, expires=None, discard=False,
+            comment=None, comment_url=None, rest={}, rfc2109=False))
+        added += 1
+    jar.save(ignore_discard=True, ignore_expires=True)
+    return f'{host} 쿠키 {added}개 저장 → {COOKIE_PATH}'
+
+
+def cmd_login(args):
+    """로그인 링크 안내 → 브라우저 로그인 폴링 → 세션(쿠키) 자동 저장."""
+    site = args.site or 'adot'
+    print(f'🔗 브라우저에서 로그인하세요 ({site}) — 링크를 열고 로그인하면 자동으로 감지·저장됩니다.')
+    r = subprocess.run([ADOT_BIN, site, 'login', '--open'])
+    if r.returncode != 0:
+        sys.exit('로그인이 확인되지 않았습니다. 링크를 브라우저에 붙여넣고 다시 시도하세요.')
+    print('💾 세션 저장 중...')
+    print(_import_cookies(site))
+
+
 def cmd_cookies(args):
     act = args.action or 'list'
     jar = _cookie_jar()
@@ -290,26 +325,7 @@ def cmd_cookies(args):
         site = args.target
         if not site:
             sys.exit('사이트 이름이 필요합니다: cookies import adot|eeum|toktok')
-        r = subprocess.run([ADOT_BIN, site, 'cookies'], capture_output=True, text=True, timeout=60)
-        if r.returncode != 0:
-            sys.exit((r.stderr or 'webbridge 실패').strip())
-        host, _, cookie_str = r.stdout.strip().partition('|')
-        if not cookie_str:
-            print(f'{host}: 공유 가능한 쿠키 없음 (HttpOnly 쿠키는 브라우저 JS로 읽을 수 없음)')
-            return
-        import http.cookiejar
-        added = 0
-        for pair in cookie_str.split('; '):
-            if '=' not in pair:
-                continue
-            name, val = pair.split('=', 1)
-            jar.set_cookie(http.cookiejar.Cookie(
-                version=0, name=name, value=val, port=None, port_spec=None,
-                domain=host, path='/', secure=False, expires=None, discard=False,
-                comment=None, comment_url=None, rest={}, rfc2109=False))
-            added += 1
-        jar.save(ignore_discard=True, ignore_expires=True)
-        print(f'{host} 쿠키 {added}개 저장 → {COOKIE_PATH}')
+        print(_import_cookies(site))
 
 
 _BSKIP = {'script', 'style', 'noscript', 'template', 'svg'}
@@ -472,7 +488,7 @@ def cmd_browser(args):
             url = urllib.parse.urljoin(final, links[int(cmd) - 1][0])
 
 
-COMMANDS = ('docs', 'widget', 'adot', 'web', 'browser', 'cookies', 'gmail', 'monitor', 'status', 'ask', 'model')
+COMMANDS = ('docs', 'widget', 'adot', 'web', 'browser', 'cookies', 'login', 'gmail', 'monitor', 'status', 'ask', 'model')
 
 
 def agent_ui(parser):
@@ -769,6 +785,10 @@ def main():
     p.add_argument('action', nargs='?', choices=['list', 'import', 'clear'])
     p.add_argument('target', nargs='?')
     p.set_defaults(fn=cmd_cookies)
+
+    p = sub.add_parser('login', help='브라우저 로그인 → 세션(쿠키) 자동 저장 (site: adot|eeum|toktok)')
+    p.add_argument('site', nargs='?', default='adot')
+    p.set_defaults(fn=cmd_login)
 
     if len(sys.argv) == 1:
         if sys.stdin.isatty() and sys.stdout.isatty():
