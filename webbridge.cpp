@@ -190,23 +190,6 @@ static std::string js_send(const Site& site, const std::string& question) {
     return s.str();
 }
 
-// Enter 전송이 먹히지 않았을 때: 입력창이 비워졌으면 이미 전송, 아니면 전송 버튼 탐색 클릭
-static std::string js_fallback(const Site& site) {
-    std::ostringstream s;
-    s << "(() => {\n"
-      << "  const ta = [...document.querySelectorAll('" << site.inputSel << "')].find(t => t.offsetParent !== null)"
-      << " || document.querySelector('" << site.inputSel << "');\n"
-      << "  if (!ta) return 'NO_INPUT';\n"
-      << "  if (!ta.value) return 'ALREADY_SENT';\n"
-      << "  const box = ta.closest('form') || ta.closest('[class*=composer]') || ta.parentElement.parentElement;\n"
-      << "  const btn = box && [...box.querySelectorAll('button')].find((b) => b.type === 'submit' ||"
-      << "    /전송|send|보내기|submit/i.test((b.getAttribute('aria-label') || '') + ' ' + (b.className || '')));\n"
-      << "  if (btn) { btn.click(); return 'CLICKED'; }\n"
-      << "  return 'NO_BUTTON';\n"
-      << "})()";
-    return s.str();
-}
-
 // 새 대화 버튼 클릭 (에이닷올/이음큐브/톡톡박사 공통 패턴)
 static const char* JS_NEW_CHAT =
     "(() => {"
@@ -216,6 +199,54 @@ static const char* JS_NEW_CHAT =
     " btn.click();"
     " return 'NEW_CHAT_CLICKED';"
     "})()";
+
+// 대기 루프 전체를 osascript 한 번으로 수행 (폴링마다 프로세스를 띄우지 않음 → 지연 감소).
+// js 는 답변 후보 문자열 하나를 반환해야 한다. 마지막 후보를 out 에 담는다.
+static int chrome_js_wait(const Site& site, const std::string& js, int maxIters, int stableNeeded,
+                         std::string& out) {
+    std::string js_path = temp_path("waitjs");
+    {
+        std::ofstream f(js_path);
+        f << js;
+    }
+    std::ostringstream s;
+    s << "on run\n"
+      << "  set jsCode to do shell script \"cat " << js_path << "\"\n"
+      << "  set prevText to \"\"\n"
+      << "  set stableCount to 0\n"
+      << "  tell application \"Google Chrome\"\n"
+      << "    repeat with i from 1 to " << maxIters << "\n"
+      << "      delay 1\n"
+      << "      set curText to \"\"\n"
+      << "      repeat with w in windows\n"
+      << "        if curText is \"\" then\n"
+      << "          repeat with t in tabs of w\n"
+      << "            if (URL of t) starts with \"" << site.urlPrefix << "\" then\n"
+      << "              set curText to execute t javascript jsCode\n"
+      << "              exit repeat\n"
+      << "            end if\n"
+      << "          end repeat\n"
+      << "        end if\n"
+      << "      end repeat\n"
+      << "      if curText is equal to prevText then\n"
+      << "        set stableCount to stableCount + 1\n"
+      << "        if stableCount is greater than or equal to " << stableNeeded << " then return curText\n"
+      << "      else\n"
+      << "        set stableCount to 0\n"
+      << "      end if\n"
+      << "      set prevText to curText\n"
+      << "    end repeat\n"
+      << "  end tell\n"
+      << "  return prevText\n"
+      << "end run\n";
+    int rc = run_osascript(s.str(), out);
+    remove(js_path.c_str());
+    if (rc != 0) {
+        std::cerr << "osascript 오류: " << out << "\n";
+        return 1;
+    }
+    return 0;
+}
 
 // ---------------------------------------------------------------- answer extraction
 
@@ -237,21 +268,25 @@ static std::string strip_trailing_meta(std::string text) {
 }
 
 // 마커 기반 (에이닷올): 마지막 "응답된 메시지" 이후
-static std::string extract_by_marker(const std::string& text, const std::string& marker) {
-    size_t i = text.rfind(marker);
-    if (i == std::string::npos) return "";
-    return strip_trailing_meta(text.substr(i + marker.size()));
-}
-
-// diff 기반 (그 외 사이트): 전송 전 텍스트 대비 새로 붙은 부분, 질문 에코는 잘라낸다.
-static std::string extract_delta(const std::string& before, const std::string& after,
-                                 const std::string& question) {
-    size_t i = 0;
-    while (i < before.size() && i < after.size() && before[i] == after[i]) ++i;
-    std::string d = after.substr(i);
-    size_t q = d.find(question);
-    if (q != std::string::npos && q < 200) d = d.substr(q + question.size());
-    return strip_trailing_meta(d);
+// 폴링용 JS: 답변 후보 문자열만 반환 (전송 후 매 초 실행됨).
+// - 마커 사이트(에이닷올): 마지막 마커 이후
+// - 그 외: 전송 전 텍스트(before)와의 공통 접두부를 제외한 새 텍스트
+static std::string js_poll(const Site& site, const std::string& before) {
+    std::ostringstream s;
+    s << "(() => {\n"
+      << "  const m = document.querySelector('main') || document.body;\n"
+      << "  const text = m.innerText;\n";
+    if (site.answerMarker[0]) {
+        s << "  const i = text.lastIndexOf(" << json_escape(site.answerMarker) << ");\n"
+          << "  return i >= 0 ? text.slice(i + " << std::string(site.answerMarker).size() << ") : '';\n";
+    } else {
+        s << "  const before = " << json_escape(before) << ";\n"
+          << "  let i = 0;\n"
+          << "  while (i < before.length && i < text.length && before[i] === text[i]) i++;\n"
+          << "  return text.slice(i);\n";
+    }
+    s << "})()";
+    return s.str();
 }
 
 // ---------------------------------------------------------------- commands
@@ -298,38 +333,19 @@ static int cmd_ask(const Site& site, const std::string& question) {
         std::cerr << "질문 전송 실패: " << out << " (입력창/전송 방식 확인 필요)\n";
         return 1;
     }
-    std::cout << "전송됨. 응답 대기 중..." << std::flush;
+    std::cout << "전송됨. 응답 대기 중..." << std::endl;
 
-    int max_polls = 120;  // 2초 간격, 최대 4분
-    if (const char* e = getenv("WEBBRIDGE_MAX_POLLS")) max_polls = atoi(e);
-    std::string prev, answer;
-    int stable = 0;
-    bool fell_back = false;
-    for (int i = 0; i < max_polls; ++i) {
-        std::this_thread::sleep_for(std::chrono::seconds(2));
-        std::string page;
-        if (chrome_js(site, JS_PULL, page)) return 1;
-        std::string cur = site.answerMarker[0]
-                              ? extract_by_marker(page, site.answerMarker)
-                              : extract_delta(before, page, question);
-        if (!fell_back && i >= 8 && cur.empty()) {
-            std::string fb;
-            if (!chrome_js(site, js_fallback(site), fb) && fb == "CLICKED")
-                std::cout << " (전송 버튼 클릭)" << std::flush;
-            fell_back = true;
-        }
-        if (!cur.empty() && cur == prev) {
-            if (++stable >= 3) {
-                answer = cur;
-                break;
-            }
-        } else {
-            stable = 0;
-        }
-        prev = cur;
-        std::cout << "." << std::flush;
+    int max_secs = 120;  // 1초 간격 폴링, 최대 2분 (WEBBRIDGE_MAX_POLLS 로 조정)
+    if (const char* e = getenv("WEBBRIDGE_MAX_POLLS")) max_secs = atoi(e);
+    std::string tail;
+    if (chrome_js_wait(site, js_poll(site, before), max_secs, 2, tail)) return 1;
+
+    std::string answer = tail;
+    if (!site.answerMarker[0]) {  // 질문 에코 제거
+        size_t q = answer.find(question);
+        if (q != std::string::npos && q < 200) answer = answer.substr(q + question.size());
     }
-    std::cout << "\n";
+    answer = strip_trailing_meta(answer);
     if (answer.empty()) {
         std::cerr << "응답이 완료되지 않았습니다 (시간 초과 또는 응답 없음).\n";
         return 1;

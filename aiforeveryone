@@ -198,25 +198,47 @@ LLM_MODEL = 'qwen/qwen3-4b-2507'
 
 
 def ask_local(prompt, history):
-    """선택된 모델(로컬 LM Studio 또는 adot 브리지)에 프롬프트 전달."""
+    """선택된 모델(로컬 LM Studio 또는 웹 AI 브리지)에 프롬프트 전달.
+
+    로컬 모델은 응답을 스트리밍으로 즉시 출력한다 (체감 지연 감소).
+    """
     model = current_model()
     if model in WEB_MODELS:
         # 웹 AI는 자체 화면 흐름이 있으므로 출력을 그대로 보여준다 (문맥은 해당 서비스가 유지)
         subprocess.run([ADOT_BIN, model, 'ask', prompt])
         return ''
     history.append({'role': 'user', 'content': prompt})
-    payload = {'model': model, 'messages': history, 'temperature': 0.3, 'max_tokens': 800}
+    payload = {'model': model, 'messages': history, 'temperature': 0.3,
+               'max_tokens': 800, 'stream': True}
     req = urllib.request.Request(LLM_URL, data=json.dumps(payload).encode(),
                                  headers={'Content-Type': 'application/json'})
+    acc = []
     try:
         with urllib.request.urlopen(req, timeout=180) as r:
-            reply = json.loads(r.read())['choices'][0]['message']['content'].strip()
+            for raw in r:
+                line = raw.decode('utf-8', 'replace').strip()
+                if not line.startswith('data:'):
+                    continue
+                data = line[5:].strip()
+                if data == '[DONE]':
+                    break
+                try:
+                    delta = json.loads(data)['choices'][0]['delta'].get('content') or ''
+                except Exception:
+                    continue
+                if delta:
+                    acc.append(delta)
+                    sys.stdout.write(delta)
+                    sys.stdout.flush()
     except Exception as e:
         history.pop()
-        return f'⚠️ 로컬 모델 오류: {e}\n   (LM Studio 상태 확인: aiforeveryone status)'
+        print(f'\n⚠️ 로컬 모델 오류: {e}\n   (LM Studio 상태 확인: aiforeveryone status)')
+        return ''
+    print()
+    reply = ''.join(acc).strip()
     history.append({'role': 'assistant', 'content': reply})
     del history[:-12]
-    return reply
+    return ''
 
 
 def cmd_ask(args):
