@@ -219,10 +219,9 @@ static const char* JS_NEW_CHAT =
     " return 'NEW_CHAT_CLICKED';"
     "})()";
 
-// 대기 루프 전체를 osascript 한 번으로 수행 (폴링마다 프로세스를 띄우지 않음 → 지연 감소).
-// js 는 답변 후보 문자열 하나를 반환해야 한다. 마지막 후보를 out 에 담는다.
-static int chrome_js_wait(const Site& site, const std::string& js, int maxIters, int stableNeeded,
-                         std::string& out) {
+// 짧은 대기 1회: secs 초 동안 1초 간격으로 폴링하되, JS 반환값이 바뀌면 즉시 반환.
+// js 는 "C|" 또는 "S|" 접두 + 답변 후보를 반환해야 한다 (C = 갱신됨, S = 그대로).
+static int chrome_js_wait_once(const Site& site, const std::string& js, int secs, std::string& out) {
     std::string js_path = temp_path("waitjs");
     {
         std::ofstream f(js_path);
@@ -231,32 +230,26 @@ static int chrome_js_wait(const Site& site, const std::string& js, int maxIters,
     std::ostringstream s;
     s << "on run\n"
       << "  set jsCode to do shell script \"cat " << js_path << "\"\n"
-      << "  set prevText to \"\"\n"
-      << "  set stableCount to 0\n"
+      << "  set res to \"\"\n"
       << "  tell application \"Google Chrome\"\n"
-      << "    repeat with i from 1 to " << maxIters << "\n"
+      << "    repeat with i from 1 to " << secs << "\n"
       << "      delay 1\n"
-      << "      set curText to \"\"\n"
       << "      repeat with w in windows\n"
-      << "        if curText is \"\" then\n"
+      << "        if res is \"\" then\n"
       << "          repeat with t in tabs of w\n"
       << "            if (URL of t) starts with \"" << site.urlPrefix << "\" then\n"
-      << "              set curText to execute t javascript jsCode\n"
+      << "              set res to execute t javascript jsCode\n"
       << "              exit repeat\n"
       << "            end if\n"
       << "          end repeat\n"
       << "        end if\n"
       << "      end repeat\n"
-      << "      if curText is equal to prevText then\n"
-      << "        set stableCount to stableCount + 1\n"
-      << "        if stableCount is greater than or equal to " << stableNeeded << " then return curText\n"
-      << "      else\n"
-      << "        set stableCount to 0\n"
+      << "      if res is not \"\" then\n"
+      << "        if res starts with \"C|\" then return res\n"
       << "      end if\n"
-      << "      set prevText to curText\n"
       << "    end repeat\n"
       << "  end tell\n"
-      << "  return prevText\n"
+      << "  return res\n"
       << "end run\n";
     int rc = run_osascript(s.str(), out);
     remove(js_path.c_str());
@@ -291,22 +284,30 @@ static std::string strip_trailing_meta(std::string text) {
 // - 마커 사이트(에이닷올): 마지막 마커 이후
 // - 그 외: 전송 전 텍스트(before)와의 공통 접두부를 제외한 새 텍스트
 static std::string js_poll(const Site& site, const std::string& before) {
-    if (site.answerJs[0]) return site.answerJs;  // 사이트 전용 답변 추출
-    std::ostringstream s;
-    s << "(() => {\n"
-      << "  const m = document.querySelector('main') || document.body;\n"
-      << "  const text = m.innerText;\n";
-    if (site.answerMarker[0]) {
-        s << "  const i = text.lastIndexOf(" << json_escape(site.answerMarker) << ");\n"
-          << "  return i >= 0 ? text.slice(i + " << std::string(site.answerMarker).size() << ") : '';\n";
+    std::string inner;
+    if (site.answerJs[0]) {
+        inner = site.answerJs;  // 사이트 전용 답변 추출
     } else {
-        s << "  const before = " << json_escape(before) << ";\n"
-          << "  let i = 0;\n"
-          << "  while (i < before.length && i < text.length && before[i] === text[i]) i++;\n"
-          << "  return text.slice(i);\n";
+        std::ostringstream e;
+        e << "(() => {\n"
+          << "  const m = document.querySelector('main') || document.body;\n"
+          << "  const text = m.innerText;\n";
+        if (site.answerMarker[0]) {
+            e << "  const i = text.lastIndexOf(" << json_escape(site.answerMarker) << ");\n"
+              << "  return i >= 0 ? text.slice(i + " << std::string(site.answerMarker).size() << ") : '';\n";
+        } else {
+            e << "  const before = " << json_escape(before) << ";\n"
+              << "  let i = 0;\n"
+              << "  while (i < before.length && i < text.length && before[i] === text[i]) i++;\n"
+              << "  return text.slice(i);\n";
+        }
+        e << "})()";
+        inner = e.str();
     }
-    s << "})()";
-    return s.str();
+    // 페이지에 이전 값을 저장해 "바뀜(C)/그대로(S)" 접두를 붙인다 - AppleScript가 즉시 반환 판단에 사용
+    return "(() => { const cur = " + inner + ";"
+           " const prev = window.__wbPrev || ''; window.__wbPrev = cur;"
+           " return (cur !== prev ? 'C|' : 'S|') + cur; })()";
 }
 
 // ---------------------------------------------------------------- commands
@@ -344,6 +345,14 @@ static int cmd_pull(const Site& site, const std::string& out_path) {
     return 0;
 }
 
+static std::string js_input_state(const Site& site) {
+    std::ostringstream s;
+    s << "(() => { const ta = [...document.querySelectorAll('" << site.inputSel
+      << "')].find(t => t.offsetParent !== null) || document.querySelector('" << site.inputSel
+      << "'); return ta && ta.value ? 'HAS_TEXT' : 'EMPTY'; })()";
+    return s.str();
+}
+
 static int cmd_ask(const Site& site, const std::string& question) {
     std::string before;
     if (chrome_js(site, js_pull(site), before)) return 1;
@@ -353,23 +362,64 @@ static int cmd_ask(const Site& site, const std::string& question) {
         std::cerr << "질문 전송 실패: " << out << " (입력창/전송 방식 확인 필요)\n";
         return 1;
     }
-    std::cout << "전송됨. 응답 대기 중..." << std::endl;
+    std::cout << "전송됨. 응답 대기 중 (·=갱신, .=대기)" << std::flush;
 
-    int max_secs = 120;  // 1초 간격 폴링, 최대 2분 (WEBBRIDGE_MAX_POLLS 로 조정)
+    // 전송 검증: 3초 뒤에도 입력창에 텍스트가 남아 있으면 제출되지 않은 것
+    std::this_thread::sleep_for(std::chrono::seconds(3));
+    std::string istate;
+    if (!chrome_js(site, js_input_state(site), istate) && istate == "HAS_TEXT") {
+        std::cerr << "\n⚠️ 전송이 되지 않은 것 같습니다 (입력창에 텍스트가 남아 있음).\n"
+                  << "   이 사이트는 신뢰 입력(실제 키 입력)만 받는 구조일 수 있습니다.\n"
+                  << "   브라우저에서 직접 전송하거나 CDP 기반 도구를 사용하세요.\n";
+        return 1;
+    }
+
+    std::string dummy;
+    chrome_js(site, "window.__wbPrev = '';", dummy);  // 변경 감지 기준 초기화
+
+    int max_secs = 120;  // WEBBRIDGE_MAX_POLLS 로 조정
     if (const char* e = getenv("WEBBRIDGE_MAX_POLLS")) max_secs = atoi(e);
-    std::string tail;
-    if (chrome_js_wait(site, js_poll(site, before), max_secs, 2, tail)) return 1;
+    std::string pollJs = js_poll(site, before);
 
-    std::string answer = tail;
+    // 전송 직후 값을 기준점으로: 이전 답변이 그대로면 새 답변으로 보지 않는다
+    std::string res, initial;
+    if (!chrome_js_wait_once(site, pollJs, 1, res))
+        initial = res.size() > 2 ? res.substr(2) : "";
+
+    std::string last = initial, answer;
+    int stable = 0, elapsed = 0;
+    while (elapsed < max_secs) {
+        if (chrome_js_wait_once(site, pollJs, 2, res)) return 1;
+        elapsed += 2;
+        bool changed = res.rfind("C|", 0) == 0;
+        std::string cur = res.size() > 2 ? res.substr(2) : "";
+        std::cout << (changed ? "·" : ".") << std::flush;
+        if (cur != initial && !cur.empty() && cur == last) {
+            if (++stable >= 2) {  // 4초간 변화 없음 = 완료
+                answer = cur;
+                break;
+            }
+        } else {
+            stable = 0;
+        }
+        last = cur;
+    }
+    std::cout << "\n";
+
+    if (answer.empty()) {
+        if (!last.empty() && last != initial) {
+            std::cout << "\n(부분 응답 - 아직 생성 중일 수 있습니다)\n"
+                      << strip_trailing_meta(last) << "\n";
+        } else {
+            std::cerr << "응답이 완료되지 않았습니다 (시간 초과 또는 응답 없음).\n";
+        }
+        return 1;
+    }
     if (!site.answerMarker[0]) {  // 질문 에코 제거
         size_t q = answer.find(question);
         if (q != std::string::npos && q < 200) answer = answer.substr(q + question.size());
     }
     answer = strip_trailing_meta(answer);
-    if (answer.empty()) {
-        std::cerr << "응답이 완료되지 않았습니다 (시간 초과 또는 응답 없음).\n";
-        return 1;
-    }
     std::cout << "\n" << answer << "\n";
     return 0;
 }
