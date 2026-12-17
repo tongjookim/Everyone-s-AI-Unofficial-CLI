@@ -483,6 +483,27 @@ def cmd_login(args):
     print(_import_cookies(site))
 
 
+def cmd_connect(args):
+    """웹 모델 연결 단순화: 탭 보장 → 로그인 확인/진행 → 쿠키 저장 → 모델 선택."""
+    site = args.site or 'adot'
+    print(f'▶ {site} 연결 준비')
+    if subprocess.run([ADOT_BIN, site, 'open']).returncode != 0:
+        sys.exit('브라우저 탭을 열 수 없습니다.')
+    r = subprocess.run([ADOT_BIN, site, 'check'], capture_output=True, text=True)
+    chk = (r.stdout or '') + (r.stderr or '')
+    print(chk.strip())
+    if '로그인/입력창 감지됨' not in chk:
+        print('🔑 로그인이 필요합니다. 브라우저에서 로그인을 완료하세요.')
+        if subprocess.run([ADOT_BIN, site, 'login', '--open']).returncode != 0:
+            sys.exit(f'로그인이 확인되지 않았습니다. 다시 시도: aiforeveryone connect {site}')
+    print('💾 세션 저장...')
+    print(_import_cookies(site))
+    cfg = _load_cfg()
+    cfg['model'] = site
+    _save_cfg(cfg)
+    print(f'✅ 연결 완료 - 현재 모델: {site} ({WEB_MODEL_NAMES.get(site, "")})')
+
+
 def cmd_cookies(args):
     act = args.action or 'list'
     jar = _cookie_jar()
@@ -671,7 +692,7 @@ def cmd_browser(args):
             url = urllib.parse.urljoin(final, links[int(cmd) - 1][0])
 
 
-COMMANDS = ('docs', 'widget', 'adot', 'web', 'browser', 'cookies', 'login', 'wsbridge', 'gmail', 'monitor', 'status', 'ask', 'model')
+COMMANDS = ('docs', 'widget', 'adot', 'web', 'connect', 'browser', 'cookies', 'login', 'wsbridge', 'gmail', 'monitor', 'status', 'ask', 'model')
 
 
 def agent_ui(parser):
@@ -968,6 +989,10 @@ def main():
     p.add_argument('action', nargs='?', choices=['list', 'import', 'clear'])
     p.add_argument('target', nargs='?')
     p.set_defaults(fn=cmd_cookies)
+
+    p = sub.add_parser('connect', help='웹 모델 한 번에 연결: connect [adot|eeum|toktok]')
+    p.add_argument('site', nargs='?', default='adot')
+    p.set_defaults(fn=cmd_connect)
 
     p = sub.add_parser('login', help='브라우저 로그인 → 세션(쿠키) 자동 저장 (site: adot|eeum|toktok)')
     p.add_argument('site', nargs='?', default='adot')

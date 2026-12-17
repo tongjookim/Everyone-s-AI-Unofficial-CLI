@@ -386,6 +386,8 @@ static int cmd_pull(const Site& site, const std::string& out_path) {
     return 0;
 }
 
+static int focus_site_tab(const Site& site);  // 아래에서 정의 (cmd_ask 전방 선언)
+
 static std::string js_input_state(const Site& site) {
     std::ostringstream s;
     s << "(() => { const ta = [...document.querySelectorAll('" << site.inputSel
@@ -395,6 +397,7 @@ static std::string js_input_state(const Site& site) {
 }
 
 static int cmd_ask(const Site& site, const std::string& question) {
+    focus_site_tab(site);  // 백그라운드 탭 스로틀링 방지 (실패해도 계속)
     std::string before;
     if (chrome_js(site, js_pull(site), before)) return 1;
     std::string out;
@@ -418,7 +421,7 @@ static int cmd_ask(const Site& site, const std::string& question) {
     std::string dummy;
     chrome_js(site, "window.__wbPrev = '';", dummy);  // 변경 감지 기준 초기화
 
-    int max_secs = 120;  // WEBBRIDGE_MAX_POLLS 로 조정
+    int max_secs = 300;  // WEBBRIDGE_MAX_POLLS 로 조정 (기본 5분)
     if (const char* e = getenv("WEBBRIDGE_MAX_POLLS")) max_secs = atoi(e);
     std::string pollJs = js_poll(site, before);
 
@@ -521,6 +524,57 @@ static int cmd_cookies(const Site& site) {
     return 0;
 }
 
+// 사이트 탭 보장: 있으면 활성화, 없으면 새 탭으로 열기
+static int cmd_open(const Site& site) {
+    std::ostringstream s;
+    s << "on run\n"
+      << "  tell application \"Google Chrome\"\n"
+      << "    repeat with w in windows\n"
+      << "      set idx to 0\n"
+      << "      repeat with t in tabs of w\n"
+      << "        set idx to idx + 1\n"
+      << "        if (URL of t) starts with \"" << site.urlPrefix << "\" then\n"
+      << "          set active tab index of w to idx\n"
+      << "          return \"EXISTING\"\n"
+      << "        end if\n"
+      << "      end repeat\n"
+      << "    end repeat\n"
+      << "    if (count of windows) is 0 then make new window\n"
+      << "    make new tab at end of tabs of window 1 with properties {URL:\"" << site.urlPrefix << "/\"}\n"
+      << "  end tell\n"
+      << "  return \"OPENED\"\n"
+      << "end run\n";
+    std::string out;
+    if (run_osascript(s.str(), out) != 0) {
+        std::cerr << "브라우저 탭 열기 실패: " << out << "\n";
+        return 1;
+    }
+    std::cout << "[" << site.name << "] " << out << " " << site.urlPrefix << "\n";
+    return 0;
+}
+
+// 해당 사이트 탭을 활성 탭으로 (백그라운드 탭 스로틀링으로 답변이 느려지는 문제 방지)
+static int focus_site_tab(const Site& site) {
+    std::ostringstream s;
+    s << "on run\n"
+      << "  tell application \"Google Chrome\"\n"
+      << "    repeat with w in windows\n"
+      << "      set idx to 0\n"
+      << "      repeat with t in tabs of w\n"
+      << "        set idx to idx + 1\n"
+      << "        if (URL of t) starts with \"" << site.urlPrefix << "\" then\n"
+      << "          set active tab index of w to idx\n"
+      << "          return \"FOCUSED\"\n"
+      << "        end if\n"
+      << "      end repeat\n"
+      << "    end repeat\n"
+      << "  end tell\n"
+      << "  return \"NOT_FOUND\"\n"
+      << "end run\n";
+    std::string out;
+    return run_osascript(s.str(), out) == 0 ? 0 : 1;
+}
+
 static int cmd_login(const Site& site, const std::string& url, bool do_open) {
     std::string st;
     if (chrome_js(site, JS_LOGIN_STATE, st)) return 1;
@@ -571,6 +625,7 @@ int main(int argc, char** argv) {
     std::string cmd = argv[argi++];
     if (cmd == "check") return cmd_check(*site);
     if (cmd == "new") return cmd_new(*site);
+    if (cmd == "open") return cmd_open(*site);
     if (cmd == "chat") return cmd_chat(*site);
     if (cmd == "cookies") return cmd_cookies(*site);
     if (cmd == "pull") {
