@@ -401,6 +401,160 @@ def cmd_browser(args):
 COMMANDS = ('docs', 'widget', 'adot', 'web', 'browser', 'gmail', 'monitor', 'status', 'ask', 'model')
 
 
+def agent_ui(parser):
+    """전용 에이전트 UI (curses TUI): 출력 영역 + 입력창 + 상태 바.
+
+    브라우저/웹 브리지처럼 터미널을 직접 쓰는 명령은 잠시 UI를 해제하고 실행한다.
+    """
+    import curses
+    import shlex
+
+    def _wrap(text, w):
+        if w <= 1:
+            return [text]
+        return [text[i:i + w] for i in range(0, max(len(text), 1), w)]
+
+    def main_loop(stdscr):
+        curses.curs_set(1)
+        curses.use_default_colors()
+        curses.init_pair(1, curses.COLOR_CYAN, -1)
+        curses.init_pair(2, curses.COLOR_YELLOW, -1)
+        curses.init_pair(3, curses.COLOR_GREEN, -1)
+        stdscr.keypad(True)
+        out = ['aiforeveryone 에이전트 UI - 명령 또는 질문을 입력하세요 (help, quit)']
+        hist, hidx, buf = [], 0, []
+        convo = []
+
+        class Pane:
+            """sys.stdout 대체: 출력 영역에 기록하고 flush 시 화면 갱신 (스트리밍 표시)."""
+            cur = ''
+
+            def write(self, s):
+                for part in s.split('\n')[:-1]:
+                    out.append(self.cur + part)
+                    self.cur = ''
+                    del out[:-400]
+                self.cur += s.split('\n')[-1]
+
+            def flush(self):
+                draw()
+
+        pane = Pane()
+
+        def put(y, x, s, n, attr=0):
+            """curses 는 화면 끝(오른쪽 아래) 쓰기에서 ERR 을 낸다 - 관용적으로 무시."""
+            try:
+                stdscr.addnstr(y, x, s, n, attr)
+            except curses.error:
+                pass
+
+        def draw():
+            stdscr.erase()
+            H, W = stdscr.getmaxyx()
+            hl = f' aiforeveryone ─ {current_model()} '
+            put(0, 0, hl + '─' * max(0, W - len(hl) - 1), W - 1,
+                curses.color_pair(1) | curses.A_BOLD)
+            rows = []
+            for line in out + ([pane.cur] if pane.cur else []):
+                rows.extend(_wrap(line, W - 2) or [''])
+            for i, line in enumerate(rows[-(H - 4):]):
+                put(1 + i, 1, line, W - 2)
+            prompt = f'aiforeveryone[{short_model(current_model())}]> '
+            y = H - 2
+            put(y, 0, prompt + ''.join(buf), W - 2, curses.color_pair(2))
+            hint = ' help · quit · status · docs · gmail · browser · web · model · reset │ 일반 텍스트 = 모델 질문 '
+            put(H - 1, 0, hint, W - 2, curses.color_pair(3))
+            try:
+                stdscr.move(y, min(len(prompt) + len(''.join(buf)), W - 2))
+            except curses.error:
+                pass
+            stdscr.refresh()
+
+        def run_captured(fn):
+            old = sys.stdout
+            sys.stdout = pane
+            try:
+                fn()
+            except SystemExit:
+                pass
+            except Exception as e:
+                pane.write(f'\n오류: {e}')
+            finally:
+                sys.stdout = old
+
+        err_count = 0
+        while True:
+            draw()
+            ch = stdscr.getch()
+            if ch == -1:      # 입력 없음/ERR (EOF 등) - 반복되면 종료
+                err_count += 1
+                if err_count >= 3:
+                    return
+                continue
+            err_count = 0
+            if ch in (10, 13, curses.KEY_ENTER):
+                line = ''.join(buf).strip()
+                buf.clear()
+                if not line:
+                    continue
+                hist.append(line)
+                hidx = len(hist)
+                out.append(f'> {line}')
+                del out[:-400]
+                if line in ('quit', 'exit', 'q'):
+                    return
+                if line in ('help', '?'):
+                    out.append('명령: ' + ', '.join(COMMANDS) + ' | reset [web] | quit | 일반 텍스트는 선택된 모델에 질문')
+                    continue
+                if line == 'clear' or line == 'reset' or line.startswith('reset '):
+                    convo.clear()
+                    out.append('(대화 문맥 초기화)')
+                    parts = line.split()
+                    if len(parts) > 1 and parts[1] == 'web':
+                        sites = parts[2:] or ['eeum', 'toktok']
+                        for site in sites:
+                            run_captured(lambda s=site: subprocess.run(
+                                ['/usr/local/bin/webbridge', s, 'new']))
+                    continue
+                toks = shlex.split(line)
+                if toks and toks[0] in COMMANDS:
+                    if toks[0] in ('browser', 'web'):
+                        curses.endwin()
+                        try:
+                            parser.parse_args(toks).fn(parser.parse_args(toks))
+                        except SystemExit:
+                            pass
+                        except Exception as e:
+                            out.append(f'오류: {e}')
+                        stdscr.refresh()
+                        continue
+                    run_captured(lambda: parser.parse_args(toks).fn(parser.parse_args(toks)))
+                else:
+                    run_captured(lambda: ask_local(line, convo))
+            elif ch in (curses.KEY_BACKSPACE, 127, 8):
+                if buf:
+                    buf.pop()
+            elif ch == curses.KEY_UP:
+                if hist and hidx > 0:
+                    hidx -= 1
+                    buf[:] = list(hist[hidx])
+            elif ch == curses.KEY_DOWN:
+                if hidx < len(hist) - 1:
+                    hidx += 1
+                    buf[:] = list(hist[hidx])
+                else:
+                    hidx = len(hist)
+                    buf.clear()
+            elif ch == 3:      # Ctrl-C: 입력 취소
+                buf.clear()
+            elif ch == 4:      # Ctrl-D: 종료
+                return
+            elif 32 <= ch < 0x110000:
+                buf.append(chr(ch))
+
+    curses.wrapper(main_loop)
+
+
 def repl(parser):
     """프롬프트 입력창: 서브커맨드 또는 로컬 모델과의 자유 대화."""
     import shlex
@@ -496,7 +650,10 @@ def main():
     p.set_defaults(fn=cmd_model)
 
     if len(sys.argv) == 1:
-        repl(ap)
+        if sys.stdin.isatty() and sys.stdout.isatty():
+            agent_ui(ap)   # 전용 에이전트 UI (터미널)
+        else:
+            repl(ap)       # 파이프/비대화형
         return
     args = ap.parse_args()
     args.fn(args)
