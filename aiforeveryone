@@ -1,12 +1,8 @@
 #!/usr/bin/env python3
-"""aiforeveryone - 이 Mac의 개인 자동화 작업 통합 CLI.
+"""aiforeveryone - 모두의 AI(이음큐브·에이닷올·톡톡박사) 비공식 CLI (macOS).
 
 서브커맨드:
-  docs        Documents 문서 분석 결과 (자주 쓰는 / 검토 필요)
-  widget      바탕화면 문서 위젯(HTML) 재생성
-  adot        에이닷올 대화 동기화 파일 확인 (--open 으로 열기)
-  gmail       Gmail 에이전트 최근 실행 요약 (--organize 로 즉시 실행)
-  monitor     Gmail 에이전트 상태 점검 + 알림
+  adot        에이닷올 브리지 (check/login/pull/ask/new)
   status      전체 구성요소 상태 한눈에
   ask         로컬 모델에 한 번 질문
   model       모델 목록/선택
@@ -16,18 +12,9 @@
 인자 없이 실행:
   aiforeveryone     프롬프트 입력창 (명령 입력 또는 로컬 모델과 대화)
 """
-import argparse, codecs, html, html.parser, json, os, re, sqlite3, subprocess, sys, time, urllib.parse, urllib.request
+import argparse, codecs, html, html.parser, json, os, re, subprocess, sys, time, urllib.parse, urllib.request
 
-BASE = '/Users/kimtongjoo'
-BIN = BASE + '/.openclaw/bin'
-DOCW = BIN + '/document-widget.py'
-MONITOR = BIN + '/gmail-agent-monitor.sh'
-GMAIL = BASE + '/.openclaw/workspace/bin/gmail'
-GLOG = BASE + '/.openclaw/tmp/gmail-organize.log'
-GREPORT = BASE + '/.openclaw/workspace/gmail-report.md'
-GDB = BASE + '/.openclaw/state/openclaw.sqlite'
-ADOT_SYNC = BASE + '/Documents/문서/md/에이닷올-대화-동기화.md'
-WIDGET = BASE + '/Desktop/문서-위젯.html'
+BASE = os.path.expanduser('~')
 HCONFIG = BASE + '/.openclaw/aiforeveryone.json'
 COOKIE_PATH = BASE + '/.openclaw/cookies.txt'
 MODEL_DEFAULT = 'qwen/qwen3-4b-2507'
@@ -38,13 +25,10 @@ WEB_MODEL_NAMES = {'adot': '에이닷올', 'eeum': '이음큐브', 'toktok': '�
 
 
 def _load_cfg():
-    # 이전 이름(modooai/harness)의 설정 파일도 이어서 읽는다
-    for p in (HCONFIG, BASE + '/.openclaw/modooai.json', BASE + '/.openclaw/harness.json'):
-        try:
-            return json.load(open(p))
-        except Exception:
-            continue
-    return {}
+    try:
+        return json.load(open(HCONFIG))
+    except Exception:
+        return {}
 
 
 def _save_cfg(cfg):
@@ -68,21 +52,6 @@ def available_models():
         return []
 
 
-def fmt_age(sec):
-    if sec < 3600:
-        return f'{int(sec // 60)}분 전'
-    if sec < 86400:
-        return f'{int(sec // 3600)}시간 전'
-    return f'{int(sec // 86400)}일 전'
-
-
-def file_age(path):
-    try:
-        return time.time() - os.stat(path).st_mtime
-    except OSError:
-        return None
-
-
 def lmstudio_ok():
     try:
         with urllib.request.urlopen('http://127.0.0.1:1234/v1/models', timeout=3) as r:
@@ -91,82 +60,13 @@ def lmstudio_ok():
         return False
 
 
-def cmd_docs(args):
-    out = subprocess.run([sys.executable, DOCW, '--json', '--limit', str(args.limit)],
-                         capture_output=True, text=True, check=True).stdout
-    d = json.loads(out)
-    print(f'📄 Documents 분석 · 문서 {d["total"]}개 · {time.strftime("%H:%M:%S")} 기준\n')
-    print('⭐ 자주 쓰는 문서')
-    if not d['frequent']:
-        print('   (최근 30일 사용 기록 없음)')
-    for f in d['frequent']:
-        print(f'   {fmt_age(f["age_use"]):>8}  {f["name"]}')
-    print('\n🔍 검토가 필요한 문서')
-    if not d['review']:
-        print('   (검토 대상 없음)')
-    for f in d['review']:
-        print(f'   {fmt_age(f["age_mod"]):>8}  {f["name"]}  [{", ".join(f["reasons"])}]')
-
-
-def cmd_widget(args):
-    r = subprocess.run([sys.executable, DOCW], capture_output=True, text=True)
-    print(r.stdout.strip() or r.stderr.strip())
-    if args.open:
-        subprocess.run(['open', WIDGET])
-
-
 def cmd_web(args):
     os.execv('/usr/local/bin/webbridge', ['webbridge'] + args.rest)
 
 
 def cmd_adot(args):
-    rest = getattr(args, 'rest', [])
-    if rest and rest[0] in ('check', 'login', 'pull', 'ask', 'new', 'cookies', 'chat'):
-        os.execv(ADOT_BIN, [ADOT_BIN, 'adot'] + rest)
-    age = file_age(ADOT_SYNC)
-    if age is None:
-        sys.exit(f'동기화 파일 없음: {ADOT_SYNC}\n(adot-sync-watch 자동화가 15분마다 갱신합니다)')
-    size = os.path.getsize(ADOT_SYNC)
-    print(f'📎 {ADOT_SYNC}')
-    print(f'   {size}B · 마지막 동기화 {fmt_age(age)}\n')
-    lines = [l for l in open(ADOT_SYNC, errors='replace').read().splitlines() if l.strip()]
-    for l in lines[:args.lines]:
-        print('   ' + l[:110])
-    if len(lines) > args.lines:
-        print(f'   … ({len(lines) - args.lines}줄 더)')
-    if args.open:
-        subprocess.run(['open', ADOT_SYNC])
-
-
-def cmd_gmail(args):
-    if args.organize:
-        cmd = [GMAIL, 'organize'] + (['--dry-run'] if args.dry_run else [])
-        subprocess.run(cmd)
-        return
-    print('📧 Gmail 에이전트')
-    age = file_age(GLOG)
-    print(f'   로그: {GLOG} ({fmt_age(age) if age is not None else "없음"})')
-    try:
-        tail = [l for l in open(GLOG, errors='replace').read().splitlines() if l.strip()][-args.lines:]
-        for l in tail:
-            print('   ' + l[:130])
-    except OSError:
-        print('   (로그 없음)')
-    age = file_age(GREPORT)
-    if age is not None:
-        print(f'\n   리포트: {GREPORT} ({fmt_age(age)})')
-        for l in open(GREPORT, errors='replace').read().splitlines()[:4]:
-            print('   ' + l[:110])
-
-
-def cmd_monitor(args):
-    r = subprocess.run(['/bin/sh', MONITOR], capture_output=True, text=True)
-    print(r.stdout.strip() or '(이상 없음)')
-    log = BASE + '/.openclaw/logs/gmail-agent-monitor.log'
-    try:
-        print('   마지막 점검 기록: ' + open(log, errors='replace').read().splitlines()[-1])
-    except (OSError, IndexError):
-        pass
+    rest = getattr(args, 'rest', []) or ['check']
+    os.execv(ADOT_BIN, [ADOT_BIN, 'adot'] + rest)
 
 
 def cmd_status(args):
@@ -174,24 +74,6 @@ def cmd_status(args):
     ok = lmstudio_ok()
     print(f'  LM Studio (127.0.0.1:1234)  {"✅ 정상" if ok else "❌ 응답 없음"}')
     print(f'  선택 모델          {current_model()}')
-    try:
-        con = sqlite3.connect(f'file:{GDB}?mode=ro', uri=True)
-        for name, st in con.execute(
-                "SELECT name, json_extract(state_json,'$.lastRunStatus') FROM cron_jobs "
-                "WHERE name IN ('gmail-organize','gmail-sweep-tabs') ORDER BY name"):
-            print(f'  크론 {name:<18} {"✅" if st == "ok" else "⚠️"} {st}')
-        con.close()
-    except Exception as e:
-        print(f'  크론 상태 조회 실패: {e}')
-    for label, path in (('문서 위젯', WIDGET), ('에이닷 동기화', ADOT_SYNC),
-                        ('Gmail 로그', GLOG), ('모니터 로그', BASE + '/.openclaw/logs/gmail-agent-monitor.log')):
-        age = file_age(path)
-        print(f'  {label:<14} {"✅" if age is not None and age < 86400 else "⚠️"} '
-              f'{fmt_age(age) if age is not None else "없음"}')
-    # Übersicht 데스크톱 위젯 프로세스 (pgrep은 이 환경에서 불가 → ps 사용)
-    r = subprocess.run(['ps', 'aux'], capture_output=True, text=True)
-    running = any('bersicht.app/Contents/MacOS' in l for l in r.stdout.splitlines())
-    print(f'  Übersicht 위젯  {"✅ 실행 중" if running else "⚠️ 꺼져 있음"}')
 
 
 LLM_URL = 'http://127.0.0.1:1234/v1/chat/completions'
@@ -692,7 +574,7 @@ def cmd_browser(args):
             url = urllib.parse.urljoin(final, links[int(cmd) - 1][0])
 
 
-COMMANDS = ('docs', 'widget', 'adot', 'web', 'connect', 'browser', 'cookies', 'login', 'wsbridge', 'gmail', 'monitor', 'status', 'ask', 'model')
+COMMANDS = ('adot', 'web', 'connect', 'browser', 'cookies', 'login', 'wsbridge', 'status', 'ask', 'model')
 
 
 def agent_ui(parser):
@@ -773,7 +655,7 @@ def agent_ui(parser):
             prompt = f'aiforeveryone[{short_model(current_model())}]> '
             y = H - 2
             put(y, 0, prompt + ''.join(buf), W - 2, curses.color_pair(2))
-            hint = ' / 로 명령 호출 · help · quit · status · docs · gmail · browser · web · model · reset │ 일반 텍스트 = 모델 질문 '
+            hint = ' / 로 명령 호출 · help · quit · status · browser · web · model · reset │ 일반 텍스트 = 모델 질문 '
             put(H - 1, 0, hint, W - 2, curses.color_pair(3))
             try:
                 stdscr.move(y, min(_dwidth(prompt + ''.join(buf)), W - 2))
@@ -940,31 +822,12 @@ def repl(parser):
 
 
 def main():
-    ap = argparse.ArgumentParser(prog='aiforeveryone', description='개인 자동화 작업 통합 CLI (인자 없이 실행하면 프롬프트 입력창)')
+    ap = argparse.ArgumentParser(prog='aiforeveryone', description='모두의 AI 비공식 CLI (인자 없이 실행하면 프롬프트 입력창)')
     sub = ap.add_subparsers(dest='cmd', required=True)
-    p = sub.add_parser('docs', help='문서 분석 결과 출력')
-    p.add_argument('--limit', type=int, default=8)
-    p.set_defaults(fn=cmd_docs)
-
-    p = sub.add_parser('widget', help='바탕화면 문서 위젯 재생성')
-    p.add_argument('--open', action='store_true')
-    p.set_defaults(fn=cmd_widget)
-
-    p = sub.add_parser('adot', help='에이닷올: 동기화 파일 확인 또는 브라우저 브리지(check/login/pull/ask)')
-    p.add_argument('--lines', type=int, default=12)
-    p.add_argument('--open', action='store_true')
+    p = sub.add_parser('adot', help='에이닷올 브리지(check/login/pull/ask/new)')
     p.add_argument('rest', nargs=argparse.REMAINDER,
                    help='adot 브리지에 그대로 전달: check | login [--open] | pull [--out F] | ask "질문"')
     p.set_defaults(fn=cmd_adot)
-
-    p = sub.add_parser('gmail', help='Gmail 에이전트 요약/실행')
-    p.add_argument('--organize', action='store_true', help='지금 정리 작업 실행')
-    p.add_argument('--dry-run', action='store_true')
-    p.add_argument('--lines', type=int, default=8)
-    p.set_defaults(fn=cmd_gmail)
-
-    p = sub.add_parser('monitor', help='Gmail 에이전트 상태 점검')
-    p.set_defaults(fn=cmd_monitor)
 
     p = sub.add_parser('status', help='전체 상태 요약')
     p.set_defaults(fn=cmd_status)
