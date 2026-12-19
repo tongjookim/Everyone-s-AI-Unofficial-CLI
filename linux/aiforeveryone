@@ -87,7 +87,7 @@ def cmd_adot(args):
 
 
 def cmd_status(args):
-    print('🩺 aiforeveryone status\n')
+    print('🩺 AI for Everyone status\n')
     ok = lmstudio_ok()
     print(f'  LM Studio (127.0.0.1:1234)  {"✅ 정상" if ok else "❌ 응답 없음 (웹 모델만 쓰면 무시)"}')
     print(f'  선택 모델          {current_model()}')
