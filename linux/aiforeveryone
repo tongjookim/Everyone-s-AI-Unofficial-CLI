@@ -816,7 +816,12 @@ def agent_ui(parser):
         stdscr.keypad(True)
         out = []
         hist, buf, convo = [], [], []
-        st = {'pos': 0, 'hidx': 0, 'sel': 0, 'th': None, 't0': 0.0}
+        st = {'pos': 0, 'hidx': 0, 'sel': 0, 'th': None, 't0': 0.0, 'scroll': 0, 'nrows': 0, 'conv_h': 10}
+        if not os.environ.get('AIF_NO_MOUSE'):
+            try:    # 마우스 휠 스크롤 (텍스트 선택은 Shift+드래그)
+                curses.mousemask(getattr(curses, 'BUTTON4_PRESSED', 0) | getattr(curses, 'BUTTON5_PRESSED', 0))
+            except curses.error:
+                pass
 
         class Pane:
             """sys.stdout/stderr 대체: 대화 영역에 기록 (화면 갱신은 메인 루프가 담당)."""
@@ -827,7 +832,7 @@ def agent_ui(parser):
                 for part in parts[:-1]:
                     out.append(self.cur + part)
                     self.cur = ''
-                    del out[:-600]
+                    del out[:-5000]
                 self.cur += parts[-1]
                 return len(s)
 
@@ -924,7 +929,15 @@ def agent_ui(parser):
             st['sel'] = min(st['sel'], max(0, len(items) - 1))
             extra = len(items) if items else (1 if busy else 0)
             conv_h = H - 4 - extra
-            for i, (txt, kind) in enumerate(build_rows(W)[-conv_h:]):
+            rows = build_rows(W)
+            total = len(rows)
+            if st['scroll'] > 0 and total > st['nrows']:
+                st['scroll'] += total - st['nrows']     # 스크롤 중에는 보던 위치 유지
+            st['nrows'] = total
+            st['conv_h'] = conv_h
+            st['scroll'] = max(0, min(st['scroll'], total - conv_h))
+            end = total - st['scroll']
+            for i, (txt, kind) in enumerate(rows[max(0, end - conv_h):end]):
                 draw_row(i, txt, kind, W)
 
             by = H - 4          # 입력창 상단 y
@@ -957,7 +970,10 @@ def agent_ui(parser):
                 put(by + 1, 4, '질문하거나 / 로 명령을 입력하세요', tw, curses.A_DIM)
             put(by + 2, 0, '╰' + '─' * (W - 2) + '╯', W, bc)
 
-            left = ' ? /help · ↑↓ 기록 · Tab 완성'
+            if st['scroll'] > 0:
+                left = f' ↑ 스크롤 중 · 아래 {st["scroll"]}줄 · PgDn/휠↓ 로 내리기 · 입력하면 맨 아래로'
+            else:
+                left = ' ? /help · ↑↓ 기록 · Tab 완성 · PgUp/PgDn 스크롤'
             right = f'{current_model()} '
             put(H - 1, 0, left, W - 1, curses.A_DIM)
             put(H - 1, max(len(left) + 1, W - 1 - _dwidth(right)), right, W - 1, curses.A_DIM)
@@ -1110,6 +1126,7 @@ def agent_ui(parser):
                     buf.clear()
                     st['pos'] = 0
                     st['sel'] = 0
+                    st['scroll'] = 0
                     if not submit(line):
                         return
                 elif ch in ('\x7f', '\x08'):
@@ -1137,11 +1154,27 @@ def agent_ui(parser):
                     buf.clear()
                     st['pos'] = 0
                 elif ch.isprintable():
+                    st['scroll'] = 0
                     buf.insert(pos, ch)
                     st['pos'] = pos + 1
                     st['sel'] = 0
             elif ch == curses.KEY_RESIZE:
                 continue
+            elif ch in (curses.KEY_PPAGE, curses.KEY_NPAGE, getattr(curses, 'KEY_SR', -1), getattr(curses, 'KEY_SF', -1)):
+                page = max(1, st['conv_h'] - 2)
+                step = {curses.KEY_PPAGE: page, curses.KEY_NPAGE: -page}.get(ch)
+                if step is None:
+                    step = 1 if ch == getattr(curses, 'KEY_SR', -1) else -1
+                st['scroll'] = max(0, st['scroll'] + step)
+            elif ch == curses.KEY_MOUSE:
+                try:
+                    _, _, _, _, bstate = curses.getmouse()
+                except curses.error:
+                    continue
+                if bstate & getattr(curses, 'BUTTON4_PRESSED', 0):
+                    st['scroll'] += 3
+                elif bstate & getattr(curses, 'BUTTON5_PRESSED', 0):
+                    st['scroll'] = max(0, st['scroll'] - 3)
             elif ch in (curses.KEY_BACKSPACE,):
                 if pos > 0:
                     del buf[pos - 1]
