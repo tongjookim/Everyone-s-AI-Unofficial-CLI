@@ -80,8 +80,11 @@ aiforeveryone login-eeum      # 이음큐브 (login-adot: 에이닷올, login-to
 aiforeveryone                      # Claude Code 풍 입력창 (/ 로 명령 메뉴, Running... 표시, Esc 중단)
 aiforeveryone model eeum           # 모델 선택 (adot|eeum|toktok|로컬 모델)
 aiforeveryone code "calc.py 만들어줘" --dir ~/proj --dry-run
+aiforeveryone new                  # 새 세션: 선택한 웹 AI 에서 새 대화 열기 (new all: 3곳 전부)
+aiforeveryone --new                # 새 세션으로 입력창 시작 (입력창 안에서는 /new)
 ```
 
 - 답변은 **본문만** 추출합니다 (버튼, 추천 질문, 면책 문구, 출처 칩 제외). 코드블록은 ``` 펜스와 들여쓰기를 보존합니다.
+- `/new`: 화면과 대화 문맥을 비우고 웹 AI 에서 새 대화를 엽니다. 로컬 모델은 호출마다 독립이라 문맥만 비웁니다.
 - `code`: 모델 답변의 `FILE: 경로` + 코드블록을 서버 파일로 반영합니다. 기준 폴더(`--dir`) 밖에는 쓰지 않고, diff 확인 후 `[y/N]` 승인을 받으며, 덮어쓰는 파일은 `.aif-backup/` 에 백업합니다. 코드를 실행하지는 않습니다.
 - 서비스 화면(DOM) 구조가 바뀌면 `webbridge.py` 의 `SITES` 셀렉터를 고쳐야 할 수 있습니다.

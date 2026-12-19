@@ -305,6 +305,40 @@ def cmd_ask(args):
         print(r)
 
 
+def new_session_sites(targets):
+    """/new 인자 → 새 대화를 열 웹 사이트 목록. 비면 현재 선택 모델(웹 AI 일 때만), 'all' 이면 3곳 전부."""
+    if not targets:
+        return [current_model()] if current_model() in WEB_MODELS else []
+    if targets == ['all']:
+        return list(WEB_MODELS)
+    bad = [t for t in targets if t not in WEB_MODELS]
+    if bad:
+        raise ValueError('알 수 없는 사이트: ' + ', '.join(bad) + '  (adot|eeum|toktok|all)')
+    return list(dict.fromkeys(targets))
+
+
+def open_new_sessions(sites, emit=print):
+    """각 웹 AI 에서 새 대화를 연다 (이전 대화 문맥이 이어지지 않는다)."""
+    for site in sites:
+        try:
+            r = subprocess.run([ADOT_BIN, site, 'new'], capture_output=True, text=True, timeout=90)
+            msg = (r.stdout or r.stderr).strip().splitlines()
+            emit(f'  ⎿ {WEB_MODEL_NAMES.get(site, site)}: ' + (msg[-1] if msg else '새 대화'))
+        except Exception as e:
+            emit(f'  ⎿ {WEB_MODEL_NAMES.get(site, site)}: 오류 {e}')
+
+
+def cmd_new(args):
+    try:
+        sites = new_session_sites(args.sites)
+    except ValueError as e:
+        sys.exit(str(e))
+    if not sites:
+        print('  ⎿ 로컬 모델은 호출마다 독립이라 열 세션이 없습니다 (model 로 웹 AI 선택).')
+        return
+    open_new_sessions(sites)
+
+
 def cmd_model(args):
     models = list(WEB_MODELS) + available_models()
     cur = current_model()
@@ -741,12 +775,13 @@ CMD_HELP = {
     'cookies': '쿠키 저장소 list|import|clear',
     'adot': '에이닷올 동기화/브리지',
     'ask': '로컬 모델에 한 번 질문',
+    'new': '새 세션 시작: 화면·문맥 비우고 웹 AI 새 대화 (new all)',
     'reset': '대화 문맥 초기화 (reset web: 웹 대화도)',
     'clear': '대화 문맥 초기화',
     'help': '명령 도움말',
     'quit': '종료',
 }
-MENU_ORDER = ('code', 'model', 'status', 'login-adot', 'login-eeum', 'login-toktok', 'login',
+MENU_ORDER = ('new', 'code', 'model', 'status', 'login-adot', 'login-eeum', 'login-toktok', 'login',
               'browser', 'web', 'cookie', 'cookies', 'adot', 'ask', 'reset', 'clear', 'help', 'quit')
 SPINNER = '⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏'
 
@@ -769,7 +804,7 @@ def agent_ui(parser):
     import unicodedata
 
     os.environ.setdefault('ESCDELAY', '25')
-    valid = set(COMMANDS) | {'reset', 'clear', 'help', 'quit', 'exit', 'q'}
+    valid = set(COMMANDS) | {'new', 'reset', 'clear', 'help', 'quit', 'exit', 'q'}
     menu_names = [n for n in MENU_ORDER if n in valid]
     terminal_cmds = ('browser', 'web', 'cookie', 'cookies', 'login', 'adot', 'code') + LOGIN_CMDS
 
@@ -1060,6 +1095,23 @@ def agent_ui(parser):
             out.append(f'> {raw.strip()}')
             if first == 'help':
                 show_help()
+            elif first == 'new':
+                try:
+                    sites = new_session_sites(toks[1:])
+                except ValueError as e:
+                    out.append(f'  {e}')
+                    out.append('')
+                    return True
+                convo.clear()
+                del out[:]
+                pane.cur = ''
+                st['scroll'] = 0
+                out.append('  ✻ 새 세션 — 이전 대화 문맥을 비웠습니다.')
+                if sites:
+                    start_job(lambda: open_new_sessions(sites))
+                else:
+                    out.append('  ⎿ 로컬 모델은 호출마다 독립입니다.')
+                out.append('')
             elif first in ('clear', 'reset'):
                 convo.clear()
                 out.append('  ⎿ 대화 문맥 초기화')
@@ -1233,13 +1285,23 @@ def repl(parser):
             if not line:
                 print('명령: /' + ', /'.join(COMMANDS + ('reset', 'clear', 'quit', 'help')))
                 continue
-            if line.split()[0] not in COMMANDS + ('reset', 'clear', 'quit', 'exit', 'q', 'help'):
+            if line.split()[0] not in COMMANDS + ('new', 'reset', 'clear', 'quit', 'exit', 'q', 'help'):
                 print(f'알 수 없는 명령: /{line.split()[0]}  (/만 입력하면 목록)')
                 continue
         if line in ('quit', 'exit', 'q'):
             return
         if line in ('help', '?'):
             parser.print_help()
+            continue
+        if line == 'new' or line.startswith('new '):
+            history.clear()
+            try:
+                sites = new_session_sites(line.split()[1:])
+            except ValueError as e:
+                print('  ' + str(e))
+                continue
+            print('✻ 새 세션 — 이전 대화 문맥을 비웠습니다.')
+            open_new_sessions(sites) if sites else print('  ⎿ 로컬 모델은 호출마다 독립입니다.')
             continue
         if line == 'clear' or line == 'reset' or line.startswith('reset '):
             history.clear()
@@ -1287,6 +1349,10 @@ def main():
     p = sub.add_parser('status', help='전체 상태 요약')
     p.set_defaults(fn=cmd_status)
 
+    p = sub.add_parser('new', help='새 세션 시작: 웹 AI 에서 새 대화 열기 (new [adot|eeum|toktok|all])')
+    p.add_argument('sites', nargs='*', help='생략하면 선택된 모델')
+    p.set_defaults(fn=cmd_new)
+
     p = sub.add_parser('ask', help='로컬 모델에 한 번 질문')
     p.add_argument('text', nargs='+', help='질문 내용')
     p.set_defaults(fn=cmd_ask)
@@ -1328,7 +1394,15 @@ def main():
         p.add_argument('--paste', action='store_true', help='쿠키 붙여넣기 방식')
         p.set_defaults(fn=cmd_login, site=m)
 
+    fresh = sys.argv[1:] == ['--new']      # aiforeveryone --new : 새 세션으로 시작
+    if fresh:
+        del sys.argv[1:]
     if len(sys.argv) == 1:
+        if fresh:
+            sites = new_session_sites([])
+            if sites:
+                print('새 세션 시작: 웹 AI 새 대화를 여는 중…', flush=True)
+                open_new_sessions(sites)
         if sys.stdin.isatty() and sys.stdout.isatty():
             agent_ui(ap)   # 전용 에이전트 UI (터미널)
         else:
