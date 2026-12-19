@@ -15,6 +15,7 @@
 # 1) 통합 CLI
 cp aiforeveryone /usr/local/bin/aiforeveryone
 chmod +x /usr/local/bin/aiforeveryone
+ln -sf aiforeveryone /usr/local/bin/afe   # (선택) 짧은 이름: afe 로도 호출 가능
 
 # 2) 웹 브리지 (macOS, Xcode Command Line Tools 필요)
 c++ -std=c++17 -O2 -o /usr/local/bin/webbridge webbridge.cpp
@@ -30,6 +31,7 @@ ln -sf /usr/local/bin/webbridge /usr/local/bin/adot   # (선택) 하위 호환 �
 
 ```bash
 aiforeveryone                       # 프롬프트 입력창 (REPL)
+afe                                 # 위와 동일 (짧은 이름)
 aiforeveryone model                 # 사용 가능한 모델 목록/선택
 aiforeveryone browser example.com   # CLI 전용 텍스트 브라우저
 aiforeveryone web adot check        # 웹 브리지 상태 확인 (adot|eeum|toktok)
