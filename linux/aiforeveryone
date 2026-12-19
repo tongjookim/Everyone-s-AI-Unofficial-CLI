@@ -1,0 +1,1454 @@
+#!/usr/bin/env python3
+"""aiforeveryone - 이 Mac의 개인 자동화 작업 통합 CLI.
+
+서브커맨드:
+  docs        Documents 문서 분석 결과 (자주 쓰는 / 검토 필요)
+  widget      바탕화면 문서 위젯(HTML) 재생성
+  adot        에이닷올 대화 동기화 파일 확인 (--open 으로 열기)
+  gmail       Gmail 에이전트 최근 실행 요약 (--organize 로 즉시 실행)
+  monitor     Gmail 에이전트 상태 점검 + 알림
+  status      전체 구성요소 상태 한눈에
+  ask         로컬 모델에 한 번 질문
+  model       모델 목록/선택
+  web         웹 브리지(adot/eeum/toktok)
+  cookie      외부 PC 쿠키 가져오기·상태 확인 (import/set/status/clear/snippet)
+  cookies     CLI 브라우저 쿠키 저장소 (list/import/clear)
+  code        모델에게 코딩 요청 → 답변의 코드를 서버 파일로 반영 (확인/백업/기준 폴더 제한)
+  login-adot / login-eeum / login-toktok   모델별 원격 로그인 단축 명령
+  login       임시 포트 원격 로그인 (서버가 포트를 열면 내 PC 브라우저로 로그인; adot/eeum/toktok)
+  browser     CLI 전용 텍스트 브라우저 (URL 열기)
+
+인자 없이 실행:
+  aiforeveryone     프롬프트 입력창 (명령 입력 또는 로컬 모델과 대화)
+"""
+import argparse, codecs, html, html.parser, json, os, re, signal, sqlite3, subprocess, sys, threading, time, urllib.parse, urllib.request
+
+BASE = os.path.expanduser('~')
+BIN = BASE + '/.openclaw/bin'
+DOCW = BIN + '/document-widget.py'
+MONITOR = BIN + '/gmail-agent-monitor.sh'
+GMAIL = BASE + '/.openclaw/workspace/bin/gmail'
+GLOG = BASE + '/.openclaw/tmp/gmail-organize.log'
+GREPORT = BASE + '/.openclaw/workspace/gmail-report.md'
+GDB = BASE + '/.openclaw/state/openclaw.sqlite'
+ADOT_SYNC = BASE + '/Documents/문서/md/에이닷올-대화-동기화.md'
+WIDGET = BASE + '/Desktop/문서-위젯.html'
+HCONFIG = BASE + '/.openclaw/aiforeveryone.json'
+COOKIE_PATH = BASE + '/.openclaw/cookies.txt'
+MODEL_DEFAULT = 'qwen/qwen3-4b-2507'
+ADOT_BIN = os.environ.get('AIF_WEBBRIDGE') or '/usr/local/bin/webbridge'
+# 웹 AI를 '모델'처럼 선택할 수 있게 하는 백엔드 (webbridge 사이트 이름)
+WEB_MODELS = ('adot', 'eeum', 'toktok')
+WEB_MODEL_NAMES = {'adot': '에이닷올', 'eeum': '이음큐브', 'toktok': '톡톡박사'}
+
+
+def _load_cfg():
+    # 이전 이름(modooai/harness)의 설정 파일도 이어서 읽는다
+    for p in (HCONFIG, BASE + '/.openclaw/modooai.json', BASE + '/.openclaw/harness.json'):
+        try:
+            return json.load(open(p))
+        except Exception:
+            continue
+    return {}
+
+
+def _save_cfg(cfg):
+    os.makedirs(os.path.dirname(HCONFIG), exist_ok=True)
+    with open(HCONFIG, 'w') as f:
+        json.dump(cfg, f, ensure_ascii=False, indent=1)
+
+
+def current_model():
+    return _load_cfg().get('model') or MODEL_DEFAULT
+
+
+def short_model(m):
+    return m if m in WEB_MODELS else m.split('/')[-1]
+
+
+def available_models():
+    try:
+        with urllib.request.urlopen('http://127.0.0.1:1234/v1/models', timeout=3) as r:
+            return [m['id'] for m in json.loads(r.read()).get('data', [])]
+    except Exception:
+        return []
+
+
+def fmt_age(sec):
+    if sec < 3600:
+        return f'{int(sec // 60)}분 전'
+    if sec < 86400:
+        return f'{int(sec // 3600)}시간 전'
+    return f'{int(sec // 86400)}일 전'
+
+
+def file_age(path):
+    try:
+        return time.time() - os.stat(path).st_mtime
+    except OSError:
+        return None
+
+
+def lmstudio_ok():
+    try:
+        with urllib.request.urlopen('http://127.0.0.1:1234/v1/models', timeout=3) as r:
+            return r.status == 200
+    except Exception:
+        return False
+
+
+def cmd_docs(args):
+    out = subprocess.run([sys.executable, DOCW, '--json', '--limit', str(args.limit)],
+                         capture_output=True, text=True, check=True).stdout
+    d = json.loads(out)
+    print(f'📄 Documents 분석 · 문서 {d["total"]}개 · {time.strftime("%H:%M:%S")} 기준\n')
+    print('⭐ 자주 쓰는 문서')
+    if not d['frequent']:
+        print('   (최근 30일 사용 기록 없음)')
+    for f in d['frequent']:
+        print(f'   {fmt_age(f["age_use"]):>8}  {f["name"]}')
+    print('\n🔍 검토가 필요한 문서')
+    if not d['review']:
+        print('   (검토 대상 없음)')
+    for f in d['review']:
+        print(f'   {fmt_age(f["age_mod"]):>8}  {f["name"]}  [{", ".join(f["reasons"])}]')
+
+
+def cmd_widget(args):
+    r = subprocess.run([sys.executable, DOCW], capture_output=True, text=True)
+    print(r.stdout.strip() or r.stderr.strip())
+    if args.open:
+        subprocess.run(['open', WIDGET])
+
+
+def _run_bridge(argv):
+    r = subprocess.run([ADOT_BIN] + list(argv))
+    return r.returncode
+
+
+def cmd_web(args):
+    return _run_bridge(args.rest)
+
+
+def cmd_cookie(args):
+    rest = list(getattr(args, 'rest', []) or [])
+    if rest and rest[0] in WEB_MODELS:
+        return _run_bridge([rest[0], 'cookie'] + rest[1:])
+    return _run_bridge(['cookie'] + rest)
+
+
+def cmd_adot(args):
+    rest = getattr(args, 'rest', [])
+    if rest and rest[0] in ('check', 'login', 'pull', 'ask', 'new', 'cookie', 'cookies', 'chat'):
+        return _run_bridge(['adot'] + rest)
+    age = file_age(ADOT_SYNC)
+    if age is None:
+        sys.exit(f'동기화 파일 없음: {ADOT_SYNC}\n(adot-sync-watch 자동화가 15분마다 갱신합니다)')
+    size = os.path.getsize(ADOT_SYNC)
+    print(f'📎 {ADOT_SYNC}')
+    print(f'   {size}B · 마지막 동기화 {fmt_age(age)}\n')
+    lines = [l for l in open(ADOT_SYNC, errors='replace').read().splitlines() if l.strip()]
+    for l in lines[:args.lines]:
+        print('   ' + l[:110])
+    if len(lines) > args.lines:
+        print(f'   … ({len(lines) - args.lines}줄 더)')
+    if args.open:
+        subprocess.run(['open', ADOT_SYNC])
+
+
+def cmd_gmail(args):
+    if args.organize:
+        cmd = [GMAIL, 'organize'] + (['--dry-run'] if args.dry_run else [])
+        subprocess.run(cmd)
+        return
+    print('📧 Gmail 에이전트')
+    age = file_age(GLOG)
+    print(f'   로그: {GLOG} ({fmt_age(age) if age is not None else "없음"})')
+    try:
+        tail = [l for l in open(GLOG, errors='replace').read().splitlines() if l.strip()][-args.lines:]
+        for l in tail:
+            print('   ' + l[:130])
+    except OSError:
+        print('   (로그 없음)')
+    age = file_age(GREPORT)
+    if age is not None:
+        print(f'\n   리포트: {GREPORT} ({fmt_age(age)})')
+        for l in open(GREPORT, errors='replace').read().splitlines()[:4]:
+            print('   ' + l[:110])
+
+
+def cmd_monitor(args):
+    r = subprocess.run(['/bin/sh', MONITOR], capture_output=True, text=True)
+    print(r.stdout.strip() or '(이상 없음)')
+    log = BASE + '/.openclaw/logs/gmail-agent-monitor.log'
+    try:
+        print('   마지막 점검 기록: ' + open(log, errors='replace').read().splitlines()[-1])
+    except (OSError, IndexError):
+        pass
+
+
+def cmd_status(args):
+    print('🩺 aiforeveryone status\n')
+    ok = lmstudio_ok()
+    print(f'  LM Studio (127.0.0.1:1234)  {"✅ 정상" if ok else "❌ 응답 없음"}')
+    print(f'  선택 모델          {current_model()}')
+    try:
+        con = sqlite3.connect(f'file:{GDB}?mode=ro', uri=True)
+        for name, st in con.execute(
+                "SELECT name, json_extract(state_json,'$.lastRunStatus') FROM cron_jobs "
+                "WHERE name IN ('gmail-organize','gmail-sweep-tabs') ORDER BY name"):
+            print(f'  크론 {name:<18} {"✅" if st == "ok" else "⚠️"} {st}')
+        con.close()
+    except Exception as e:
+        print(f'  크론 상태 조회 실패: {e}')
+    for label, path in (('문서 위젯', WIDGET), ('에이닷 동기화', ADOT_SYNC),
+                        ('Gmail 로그', GLOG), ('모니터 로그', BASE + '/.openclaw/logs/gmail-agent-monitor.log')):
+        age = file_age(path)
+        print(f'  {label:<14} {"✅" if age is not None and age < 86400 else "⚠️"} '
+              f'{fmt_age(age) if age is not None else "없음"}')
+    # Übersicht 데스크톱 위젯 프로세스 (pgrep은 이 환경에서 불가 → ps 사용)
+    r = subprocess.run(['ps', 'aux'], capture_output=True, text=True)
+    running = any('bersicht.app/Contents/MacOS' in l for l in r.stdout.splitlines())
+    print(f'  Übersicht 위젯  {"✅ 실행 중" if running else "⚠️ 꺼져 있음"}')
+    wdir = os.path.expanduser(os.environ.get('WEBBRIDGE_STATE_DIR') or '~/.openclaw/webbridge')
+    for s in WEB_MODELS:
+        sp = os.path.join(wdir, f'{s}.json')
+        cnt = 0
+        if os.path.isfile(sp):
+            try:
+                d = json.load(open(sp, encoding='utf-8'))
+                cnt = len(d.get('cookies') or [])
+            except Exception:
+                cnt = 0
+        print(f'  웹 쿠키 {WEB_MODEL_NAMES[s]:<6} {"✅" if cnt else "⚠️"} '
+              f'{f"쿠키 {cnt}개" if cnt else "미설정 (aiforeveryone login " + s + ")"}')
+
+
+LLM_URL = 'http://127.0.0.1:1234/v1/chat/completions'
+LLM_MODEL = 'qwen/qwen3-4b-2507'
+
+
+WEB_LOGIN_REQUIRED = 3   # webbridge ask 가 '로그인 필요' 일 때 돌려주는 종료 코드
+
+
+LAST_ANSWER = ''   # 직전 질문의 답변 원문 (code 명령이 파일로 반영할 때 사용)
+IND = '  '   # 본문 들여쓰기 ('> ' / '● ' 접두사 너비와 맞춤)
+CANCEL = threading.Event()   # UI 에서 Esc/Ctrl-C 로 실행 중단 요청
+_CUR_PROC = None             # 실행 중인 webbridge 프로세스
+
+
+def cancel_current():
+    """실행 중인 요청 중단: webbridge 에 SIGINT(브라우저 정리 후 종료), 4초 내 안 끝나면 TERM."""
+    CANCEL.set()
+    p = _CUR_PROC
+    if p is not None and p.poll() is None:
+        try:
+            p.send_signal(signal.SIGINT)
+        except Exception:
+            pass
+        threading.Timer(4.0, lambda: p.poll() is None and p.terminate()).start()
+
+
+def question_text(text):
+    """질문 블록: '> 첫 줄' + 들여쓴 나머지 + 빈 줄."""
+    ls = text.splitlines() or ['']
+    return '\n'.join(['> ' + ls[0]] + [IND + l for l in ls[1:]] + [''])
+
+
+def print_question(text):
+    print(question_text(text))
+
+
+class AnswerWriter:
+    """답변을 '● ' 불릿 + 들여쓰기로 스트리밍 출력한다. 대기 중에는 'Running...' 을 표시한다.
+
+    첫 글자가 나올 때 불릿을 찍으므로 오류만 나는 경우엔 빈 불릿이 남지 않는다.
+    (일반 터미널에서는 같은 줄에 'Running...' 을 보였다가 지운다. curses UI 는 자체 스피너를 쓴다.)
+    """
+    def __init__(self, label):
+        self.label, self.started, self.bol = label, False, True
+        self.tty = sys.stdout is sys.__stdout__ and sys.stdout.isatty()
+        self._status = self.tty
+        if self._status:
+            sys.stdout.write('\x1b[2m✻ Running...\x1b[0m')
+            sys.stdout.flush()
+
+    def _clear_status(self):
+        if self._status:
+            sys.stdout.write('\r\x1b[2K')
+            sys.stdout.flush()
+            self._status = False
+
+    def write(self, s):
+        out = sys.stdout
+        for ch in s:
+            if not self.started:
+                if ch in '\r\n':
+                    continue
+                self._clear_status()
+                out.write('\x1b[32m●\x1b[0m ' if self.tty else '● ')
+                self.started = True
+                self.bol = False
+            if ch == '\n':
+                out.write('\n')
+                self.bol = True
+                continue
+            if self.bol:
+                out.write(IND)
+                self.bol = False
+            out.write(ch)
+        out.flush()
+
+    def finish(self):
+        self._clear_status()
+        if self.started:
+            sys.stdout.write('\n\n' if not self.bol else '\n')
+            sys.stdout.flush()
+        return self.started
+
+
+def _run_web_ask(model, prompt):
+    """webbridge ask 실행 → 출력은 AnswerWriter 로 정렬해 표시 (일반 터미널/curses UI 공통)."""
+    global LAST_ANSWER, _CUR_PROC
+    env = dict(os.environ, WEBBRIDGE_QUIET='1')
+    p = subprocess.Popen([ADOT_BIN, model, 'ask', prompt], stdout=subprocess.PIPE,
+                         stderr=subprocess.PIPE, env=env)
+    _CUR_PROC = p
+    w = AnswerWriter(WEB_MODEL_NAMES.get(model, model))
+    dec = codecs.getincrementaldecoder('utf-8')(errors='replace')
+    fd = p.stdout.fileno()
+    raw = []
+    while True:
+        b = os.read(fd, 512)
+        if not b:
+            break
+        t = dec.decode(b)
+        raw.append(t)
+        w.write(t)
+    t = dec.decode(b'', final=True)
+    raw.append(t)
+    w.write(t)
+    w.finish()
+    LAST_ANSWER = ''.join(raw).split('\n-----\n')[-1].strip('\n')   # 부분→전체 교체 구분선 이후만
+    err = p.stderr.read().decode('utf-8', 'replace').strip()
+    rc = p.wait()
+    _CUR_PROC = None
+    if CANCEL.is_set():
+        print('  ⎿ 중단됨\n')
+        return rc
+    if err and rc != WEB_LOGIN_REQUIRED:
+        print(err)
+    return rc
+
+
+def _ask_web(model, prompt):
+    rc = _run_web_ask(model, prompt)
+    if rc != WEB_LOGIN_REQUIRED or CANCEL.is_set():
+        return rc
+    name = WEB_MODEL_NAMES.get(model, model)
+    interactive = sys.stdout is sys.__stdout__ and sys.stdin.isatty() and sys.stdout.isatty()
+    if not interactive:
+        print(f'⚠️ {name} 로그인이 필요합니다 → /login-{model}  (임시 포트가 열리고 내 PC 브라우저로 로그인)')
+        return rc
+    try:
+        ans = input(f'🔐 {name} 로그인이 필요합니다. 임시 포트를 열어 지금 로그인할까요? [Y/n] ').strip().lower()
+    except (EOFError, KeyboardInterrupt):
+        print()
+        return rc
+    if ans not in ('', 'y', 'yes', 'ㅛ', '예', '네'):
+        return rc
+    if subprocess.run([ADOT_BIN, model, 'login']).returncode != 0:
+        return rc
+    print('🔁 로그인 완료 — 질문을 다시 보냅니다.')
+    return _run_web_ask(model, prompt)
+
+
+def ask_local(prompt, history, echo=True):
+    """선택된 모델(로컬 LM Studio 또는 웹 AI 브리지)에 프롬프트 전달.
+
+    로컬 모델은 응답을 스트리밍으로 즉시 출력한다 (체감 지연 감소).
+    echo=False 이면 질문 블록을 다시 찍지 않는다 (호출 측 UI 가 이미 표시한 경우).
+    """
+    global LAST_ANSWER
+    LAST_ANSWER = ''
+    model = current_model()
+    if echo:
+        print_question(prompt)
+    if model in WEB_MODELS:
+        # 웹 AI는 대화 문맥을 해당 서비스가 유지한다
+        _ask_web(model, prompt)
+        return ''
+    history.append({'role': 'user', 'content': prompt})
+    payload = {'model': model, 'messages': history, 'temperature': 0.3,
+               'max_tokens': 800, 'stream': True}
+    req = urllib.request.Request(LLM_URL, data=json.dumps(payload).encode(),
+                                 headers={'Content-Type': 'application/json'})
+    acc = []
+    aw = AnswerWriter(short_model(model))
+    try:
+        with urllib.request.urlopen(req, timeout=180) as r:
+            for raw in r:
+                if CANCEL.is_set():
+                    break
+                line = raw.decode('utf-8', 'replace').strip()
+                if not line.startswith('data:'):
+                    continue
+                data = line[5:].strip()
+                if data == '[DONE]':
+                    break
+                try:
+                    delta = json.loads(data)['choices'][0]['delta'].get('content') or ''
+                except Exception:
+                    continue
+                if delta:
+                    acc.append(delta)
+                    aw.write(delta)
+    except Exception as e:
+        aw.finish()
+        history.pop()
+        print(f'\n⚠️ 로컬 모델 오류: {e}\n   (LM Studio 상태 확인: aiforeveryone status)')
+        return ''
+    aw.finish()
+    if CANCEL.is_set():
+        print('  ⎿ 중단됨\n')
+    reply = ''.join(acc).strip()
+    LAST_ANSWER = reply
+    history.append({'role': 'assistant', 'content': reply})
+    del history[:-12]
+    return ''
+
+
+def cmd_ask(args):
+    r = ask_local(' '.join(args.text), [])
+    if r:
+        print(r)
+
+
+def cmd_model(args):
+    models = list(WEB_MODELS) + available_models()
+    cur = current_model()
+    if not args.id:
+        print('사용 가능한 모델 (* = 현재 선택):')
+        for m in models:
+            name = f' ({WEB_MODEL_NAMES[m]})' if m in WEB_MODELS else ''
+            print(('  * ' if m == cur else '    ') + m + name)
+        if cur not in models:
+            print(f'  * {cur} (목록에 없음 - LM Studio 미실행일 수 있음)')
+        return
+    cfg = _load_cfg()
+    cfg['model'] = args.id
+    _save_cfg(cfg)
+    print(f'모델 선택: {args.id}')
+
+
+def _import_cookies(site):
+    """브라우저(Chrome) 탭의 쿠키를 CLI 쿠키 저장소로 가져온다."""
+    r = subprocess.run([ADOT_BIN, site, 'cookies'], capture_output=True, text=True, timeout=60)
+    if r.returncode != 0:
+        return (r.stderr or 'webbridge 실패').strip()
+    host, _, cookie_str = r.stdout.strip().partition('|')
+    if not cookie_str:
+        return f'{host}: 공유 가능한 쿠키 없음 (HttpOnly 쿠키는 브라우저 JS로 읽을 수 없음)'
+    import http.cookiejar
+    jar = _cookie_jar()
+    added = 0
+    for pair in cookie_str.split('; '):
+        if '=' not in pair:
+            continue
+        name, val = pair.split('=', 1)
+        jar.set_cookie(http.cookiejar.Cookie(
+            version=0, name=name, value=val, port=None, port_spec=None,
+            domain=host, path='/', secure=False, expires=None, discard=False,
+            comment=None, comment_url=None, rest={}, rfc2109=False))
+        added += 1
+    os.makedirs(os.path.dirname(COOKIE_PATH), exist_ok=True)
+    jar.save(ignore_discard=True, ignore_expires=True)
+    return f'{host} 쿠키 {added}개 저장 → {COOKIE_PATH}'
+
+
+def cmd_login(args):
+    """외부 PC 쿠키를 받아 로그인하고 세션을 저장한다."""
+    site = args.site or 'adot'
+    extra = []
+    if getattr(args, 'paste', False):
+        extra.append('--paste')
+    if getattr(args, 'host', None):
+        extra += ['--host', args.host]
+    if getattr(args, 'port', None):
+        extra += ['--port', str(args.port)]
+    if getattr(args, 'timeout', None):
+        extra += ['--timeout', str(args.timeout)]
+    r = subprocess.run([ADOT_BIN, site, 'login'] + extra)
+    if r.returncode != 0:
+        return r.returncode
+    print('💾 CLI 브라우저 쿠키 저장소 동기화 중...')
+    print(_import_cookies(site))
+    return 0
+
+
+def cmd_cookies(args):
+    act = args.action or 'list'
+    jar = _cookie_jar()
+    if act == 'list':
+        items = sorted(jar, key=lambda c: (c.domain, c.name))
+        if not items:
+            print(f'저장된 쿠키 없음 ({COOKIE_PATH})')
+            return
+        print(f'저장된 쿠키 ({COOKIE_PATH}):')
+        for c in items:
+            exp = time.strftime('%m-%d %H:%M', time.localtime(c.expires)) if c.expires else '세션'
+            print(f'  {c.domain:<28} {c.name:<28} 만료 {exp}')
+    elif act == 'clear':
+        dom = args.target or ''
+        keep = [c for c in jar if dom and dom not in c.domain]
+        removed = len(list(jar)) - len(keep)
+        jar.clear()
+        for c in keep:
+            jar.set_cookie(c)
+        os.makedirs(os.path.dirname(COOKIE_PATH), exist_ok=True)
+        jar.save(ignore_discard=True, ignore_expires=True)
+        print(f'쿠키 {removed}개 삭제' + (f' ({dom})' if dom else ''))
+    elif act == 'import':
+        site = args.target
+        if not site:
+            sys.exit('사이트 또는 파일이 필요합니다: cookies import adot|eeum|toktok|<파일>')
+        if site not in WEB_MODELS and os.path.isfile(os.path.expanduser(site)):
+            return _run_bridge(['cookie', 'import', os.path.expanduser(site)])
+        print(_import_cookies(site))
+
+
+_BSKIP = {'script', 'style', 'noscript', 'template', 'svg'}
+_BBLOCK = {'p', 'div', 'br', 'li', 'tr', 'h1', 'h2', 'h3', 'h4', 'h5', 'h6',
+           'section', 'article', 'header', 'footer', 'pre', 'blockquote', 'ul', 'ol', 'table'}
+
+
+class _TextExtract(html.parser.HTMLParser):
+    """HTML → 터미널 텍스트(실시간 스트리밍) + 링크 수집."""
+    def __init__(self, write):
+        super().__init__(convert_charrefs=True)
+        self.write = write
+        self.skip = 0
+        self.links = []
+        self.title = ''
+        self._in_title = False
+        self._href = None
+        self._ltxt = []
+
+    def handle_starttag(self, tag, attrs):
+        if tag in _BSKIP:
+            self.skip += 1
+        elif tag == 'title':
+            self._in_title = True
+        elif tag in _BBLOCK:
+            self.write('\n')
+        elif tag == 'a':
+            href = dict(attrs).get('href')
+            if href and not href.startswith(('javascript:', '#')):
+                self._href = href
+                self._ltxt = []
+
+    def handle_endtag(self, tag):
+        if tag in _BSKIP:
+            self.skip = max(0, self.skip - 1)
+        elif tag == 'title':
+            self._in_title = False
+        elif tag == 'a' and self._href:
+            self.links.append((self._href, ' '.join(''.join(self._ltxt).split())[:60]))
+            self._href = None
+        elif tag in _BBLOCK:
+            self.write('\n')
+
+    def handle_data(self, data):
+        if self.skip:
+            return
+        if self._in_title:
+            self.title += data
+            return
+        if self._href is not None:
+            self._ltxt.append(data)
+        self.write(data)
+
+
+def _stream_write(s):
+    sys.stdout.write(s)
+    sys.stdout.flush()
+
+
+def _cookie_jar():
+    """영속 쿠키 저장소 (Mozilla 형식). 브라우저 로그인 세션을 CLI에서 재사용하기 위한 것."""
+    import http.cookiejar
+    jar = http.cookiejar.MozillaCookieJar(COOKIE_PATH)
+    try:
+        jar.load(ignore_discard=True, ignore_expires=True)
+    except Exception:
+        pass
+    return jar
+
+
+def _ssl_ctx():
+    import ssl
+    try:
+        import certifi
+        return ssl.create_default_context(cafile=certifi.where())
+    except ImportError:
+        pass
+    if os.path.exists('/etc/ssl/cert.pem'):
+        return ssl.create_default_context(cafile='/etc/ssl/cert.pem')
+    return ssl.create_default_context()
+
+
+def render_page(url):
+    """URL 을 가져와 실시간으로 텍스트 출력. (links, title, final_url) 반환.
+
+    쿠키 저장소를 사용해 브라우저에서 공유된 로그인 세션을 재사용하고,
+    새로 받은 쿠키는 저장한다.
+    """
+    jar = _cookie_jar()
+    opener = urllib.request.build_opener(
+        urllib.request.HTTPCookieProcessor(jar),
+        urllib.request.HTTPSHandler(context=_ssl_ctx()))
+    req = urllib.request.Request(url, headers={'User-Agent': 'aiforeveryone-cli-browser/1.0'})
+    try:
+        with opener.open(req, timeout=30) as r:
+            ctype = r.headers.get_content_type()
+            cs = r.headers.get_content_charset() or 'utf-8'
+            try:
+                dec = codecs.getincrementaldecoder(cs)(errors='replace')
+            except LookupError:
+                dec = codecs.getincrementaldecoder('utf-8')(errors='replace')
+            if ctype == 'text/html':
+                parser = _TextExtract(_stream_write)
+                for chunk in iter(lambda: r.read(8192), b''):
+                    parser.feed(dec.decode(chunk))
+                parser.feed(dec.decode(b'', final=True))
+                parser.close()
+                return parser.links, parser.title, r.geturl()
+            for chunk in iter(lambda: r.read(8192), b''):
+                _stream_write(dec.decode(chunk))
+            _stream_write(dec.decode(b'', final=True))
+            return [], '', r.geturl()
+    finally:
+        # 로그인 세션 등 새 쿠키를 저장 (다음 실행에서 재사용)
+        try:
+            os.makedirs(os.path.dirname(COOKIE_PATH), exist_ok=True)
+            jar.save(ignore_discard=True, ignore_expires=True)
+        except Exception:
+            pass
+
+
+def cmd_browser(args):
+    url = args.url
+    if not url.startswith(('http://', 'https://')):
+        url = 'https://' + url
+    hist = []
+    while True:
+        print(f'\n🌐 {url}')
+        print('─' * 64)
+        try:
+            links, title, final = render_page(url)
+        except Exception as e:
+            print(f'\n⚠️ 페이지 로드 실패: {e}')
+            links, title, final = [], '', url
+        print('\n' + '─' * 64)
+        if title.strip():
+            print(f'📄 {title.strip()}')
+        for i, (href, text) in enumerate(links[:25], 1):
+            print(f'  [{i}] {text or href}')
+        if len(links) > 25:
+            print(f'  … 링크 {len(links) - 25}개 더')
+        try:
+            cmd = input('[browser] 번호 | u URL | b 뒤로 | r 새로고침 | q 종료 > ').strip()
+        except (EOFError, KeyboardInterrupt):
+            print()
+            return
+        if cmd in ('q', 'quit', 'exit'):
+            return
+        if cmd == 'b':
+            if hist:
+                url = hist.pop()
+        elif cmd == 'r':
+            pass
+        elif cmd.startswith('u '):
+            nu = cmd[2:].strip()
+            if nu:
+                hist.append(url)
+                url = nu if nu.startswith(('http://', 'https://')) else 'https://' + nu
+        elif cmd.isdigit() and 1 <= int(cmd) <= len(links):
+            hist.append(url)
+            url = urllib.parse.urljoin(final, links[int(cmd) - 1][0])
+
+
+LOGIN_CMDS = tuple('login-' + m for m in WEB_MODELS)   # login-adot / login-eeum / login-toktok
+# ---------------------------------------------------------------- code: 모델 답변의 코드를 서버 파일로 반영
+CODE_PROMPT = (
+    '다음 요청을 수행하는 코드를 작성해줘. 아래 형식을 반드시 지켜서 답해줘.\n'
+    '- 파일마다 한 줄에 `FILE: 상대경로` 를 쓰고, 바로 다음 줄부터 코드블록(```)으로 파일의 전체 내용을 넣는다.\n'
+    '- 경로는 상대경로만 쓴다 (절대경로, `..` 금지).\n'
+    '- 설명은 코드블록 밖에 한두 줄로만 쓴다.\n')
+_FILE_RE = re.compile(r'^\s*[*#>\s-]*(?:FILE|파일)\s*[:：]\s*[`*]*([^\s`*]+)[`*]*\s*[*]*\s*$', re.I)
+_FENCE_RE = re.compile(r'^\s*```')
+MAX_FILE_BYTES = 512 * 1024
+DENY_DIRS = {'.git', '.ssh', '.gnupg', '.aif-backup'}
+
+
+def parse_code_answer(text):
+    """답변 → ([(경로, 내용)], [경로 없는 코드블록 내용])."""
+    files, loose, pending = [], [], None
+    lines = text.splitlines()
+    i = 0
+    while i < len(lines):
+        m = _FILE_RE.match(lines[i])
+        if m and not _FENCE_RE.match(lines[i]):
+            pending = m.group(1)
+            i += 1
+            continue
+        if _FENCE_RE.match(lines[i]):
+            j = i + 1
+            while j < len(lines) and not _FENCE_RE.match(lines[j]):
+                j += 1
+            body = '\n'.join(lines[i + 1:j]) + '\n'
+            if pending:
+                files.append((pending, body))
+            else:
+                loose.append(body)
+            pending = None
+            i = j + 1
+            continue
+        if lines[i].strip():
+            # `FILE:` 과 코드블록 사이에 언어 라벨('Python' 등 한 단어)이 끼어도 경로는 유지
+            if not re.fullmatch(r'[A-Za-z0-9+#._-]{1,20}', lines[i].strip()):
+                pending = None
+        i += 1
+    return files, loose
+
+
+def safe_target(base, rel):
+    """기준 폴더 안의 경로만 허용 (절대경로/상위경로/심볼릭 링크 탈출/민감 디렉터리 거부)."""
+    rel = (rel or '').strip()
+    if not rel or '\x00' in rel or os.path.isabs(rel) or rel.startswith('~'):
+        return None
+    norm = os.path.normpath(rel)
+    parts = norm.split(os.sep)
+    if norm in ('.', '..') or parts[0] == '..' or DENY_DIRS & set(parts):
+        return None
+    base_real = os.path.realpath(base)
+    full = os.path.realpath(os.path.join(base_real, norm))
+    if full != base_real and not full.startswith(base_real + os.sep):
+        return None
+    return full
+
+
+def cmd_code(args):
+    import difflib
+    import shutil
+    base = os.path.realpath(os.path.expanduser(args.dir))
+    if not os.path.isdir(base):
+        sys.exit(f'기준 폴더가 없습니다: {base}')
+    req = ' '.join(args.text)
+    prompt = CODE_PROMPT
+    for f in args.with_file or []:
+        fp = safe_target(base, f)
+        if not fp or not os.path.isfile(fp):
+            sys.exit(f'--with 파일을 읽을 수 없습니다(기준 폴더 안의 기존 파일만 가능): {f}')
+        prompt += f'\n현재 `{f}` 내용:\n```\n' + open(fp, encoding='utf-8', errors='replace').read() + '\n```\n'
+    prompt += '\n요청: ' + req
+    ask_local(prompt, [])
+    answer = LAST_ANSWER
+    if not answer.strip():
+        sys.exit('답변을 받지 못해 반영할 내용이 없습니다.')
+    files, loose = parse_code_answer(answer)
+    if not files and len(loose) == 1 and args.out:
+        files = [(args.out, loose[0])]
+    elif loose:
+        print(f'ℹ️ 경로가 지정되지 않은 코드블록 {len(loose)}개는 건너뜁니다 (단일 블록이면 --out 경로 지정).')
+    if not files:
+        print('반영할 파일이 없습니다 (답변에 `FILE: 경로` + 코드블록이 없음).')
+        return 1
+
+    plan = []   # (rel, full, new_text, old_text or None)
+    for rel, body in files:
+        full = safe_target(base, rel)
+        if not full:
+            print(f'⛔ 거부(기준 폴더 밖/금지 경로): {rel}')
+            continue
+        if len(body.encode('utf-8')) > MAX_FILE_BYTES:
+            print(f'⛔ 거부(너무 큼 > {MAX_FILE_BYTES // 1024}KB): {rel}')
+            continue
+        if os.path.isdir(full):
+            print(f'⛔ 거부(디렉터리): {rel}')
+            continue
+        old = None
+        if os.path.isfile(full):
+            try:
+                old = open(full, encoding='utf-8').read()
+            except UnicodeDecodeError:
+                print(f'⛔ 거부(텍스트 파일이 아님): {rel}')
+                continue
+        if old == body:
+            print(f'= 변경 없음: {rel}')
+            continue
+        plan.append((rel, full, body, old))
+    if not plan:
+        return 1
+
+    print(f'\n📝 반영 계획 (기준 폴더: {base})')
+    for rel, full, body, old in plan:
+        if old is None:
+            print(f'  + 새 파일  {rel}  ({len(body.splitlines())}줄)')
+        else:
+            diff = list(difflib.unified_diff(old.splitlines(), body.splitlines(), f'a/{rel}', f'b/{rel}', lineterm='', n=1))
+            print(f'  ~ 덮어쓰기 {rel}  (+{sum(1 for d in diff if d.startswith("+") and not d.startswith("+++"))}'
+                  f' -{sum(1 for d in diff if d.startswith("-") and not d.startswith("---"))})  → 기존 파일은 백업')
+            for d in diff[:40]:
+                print('      ' + d)
+            if len(diff) > 40:
+                print(f'      … diff {len(diff) - 40}줄 더')
+    if args.dry_run:
+        print('\n(--dry-run: 파일은 변경하지 않았습니다)')
+        return 0
+    if not args.yes:
+        if not (sys.stdin.isatty() and sys.stdout.isatty()):
+            print('\n비대화형 환경에서는 --yes 없이 반영하지 않습니다.')
+            return 1
+        try:
+            if input('\n위 내용을 서버에 반영할까요? [y/N] ').strip().lower() not in ('y', 'yes', 'ㅛ', '예', '네'):
+                print('취소했습니다.')
+                return 1
+        except (EOFError, KeyboardInterrupt):
+            print('\n취소했습니다.')
+            return 1
+
+    stamp = time.strftime('%Y%m%d-%H%M%S')
+    done = 0
+    for rel, full, body, old in plan:
+        try:
+            if old is not None:
+                bk = os.path.join(base, '.aif-backup', stamp, os.path.normpath(rel))
+                os.makedirs(os.path.dirname(bk), exist_ok=True)
+                shutil.copy2(full, bk)
+            os.makedirs(os.path.dirname(full), exist_ok=True)
+            tmp = full + '.aif-tmp'
+            with open(tmp, 'w', encoding='utf-8') as f:
+                f.write(body)
+            if old is not None:
+                shutil.copymode(full, tmp)
+            os.replace(tmp, full)
+            done += 1
+            print(f'  ✅ {rel}')
+        except OSError as e:
+            print(f'  ❌ {rel}: {e}')
+    if any(o is not None for _, _, _, o in plan):
+        print(f'백업: {os.path.join(base, ".aif-backup", stamp)}')
+    print(f'{done}/{len(plan)}개 반영 완료 (코드는 실행하지 않았습니다).')
+    return 0 if done == len(plan) else 1
+
+
+COMMANDS = ('docs', 'code', 'widget', 'adot', 'web', 'cookie', 'browser', 'cookies', 'login') + LOGIN_CMDS + ('gmail', 'monitor', 'status', 'ask', 'model')
+
+
+CMD_HELP = {
+    'code': '코딩 요청 → 답변의 코드를 서버 파일로 반영',
+    'model': '모델 목록/선택 (model eeum)',
+    'status': '전체 구성요소 상태',
+    'login-adot': '에이닷올 원격 로그인 (임시 포트)',
+    'login-eeum': '이음큐브 원격 로그인 (임시 포트)',
+    'login-toktok': '톡톡박사 원격 로그인 (임시 포트)',
+    'login': '원격 로그인 (login adot|eeum|toktok)',
+    'docs': '문서 분석 결과',
+    'gmail': 'Gmail 에이전트 요약/실행',
+    'monitor': 'Gmail 에이전트 상태 점검',
+    'browser': '텍스트 브라우저 (browser URL)',
+    'web': '웹 브리지 (web <site> check|ask|…)',
+    'cookie': '쿠키 가져오기/상태',
+    'cookies': '쿠키 저장소 list|import|clear',
+    'adot': '에이닷올 동기화/브리지',
+    'widget': '문서 위젯 재생성',
+    'ask': '로컬 모델에 한 번 질문',
+    'reset': '대화 문맥 초기화 (reset web: 웹 대화도)',
+    'clear': '대화 문맥 초기화',
+    'help': '명령 도움말',
+    'quit': '종료',
+}
+MENU_ORDER = ('code', 'model', 'status', 'login-adot', 'login-eeum', 'login-toktok', 'login', 'docs', 'gmail',
+              'monitor', 'browser', 'web', 'cookie', 'cookies', 'adot', 'widget', 'ask', 'reset', 'clear', 'help', 'quit')
+SPINNER = '⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏'
+
+
+def model_label():
+    m = current_model()
+    return WEB_MODEL_NAMES.get(m) or short_model(m)
+
+
+def agent_ui(parser):
+    """Claude Code / Antigravity 풍 에이전트 UI (curses).
+
+    상단 배너 · 대화 영역(> 질문 / ● 답변) · 둥근 입력창(❯) · 슬래시 명령 메뉴 · 상태줄.
+    요청은 별도 스레드로 실행하며 'Running...' 스피너를 보여 주고 Esc/Ctrl-C 로 중단할 수 있다.
+    터미널을 직접 쓰는 명령(login/browser/code …)은 UI 를 잠시 내리고 실행한다.
+    """
+    import curses
+    import locale
+    import shlex
+    import unicodedata
+
+    os.environ.setdefault('ESCDELAY', '25')
+    valid = set(COMMANDS) | {'reset', 'clear', 'help', 'quit', 'exit', 'q'}
+    menu_names = [n for n in MENU_ORDER if n in valid]
+    terminal_cmds = ('browser', 'web', 'cookie', 'cookies', 'login', 'adot', 'code') + LOGIN_CMDS
+
+    def _cwidth(c):
+        return 2 if unicodedata.east_asian_width(c) in 'WF' else 0 if unicodedata.combining(c) else 1
+
+    def _dwidth(s):
+        return sum(_cwidth(c) for c in s)
+
+    def _trunc(s, w):
+        acc, cw = [], 0
+        for c in s:
+            k = _cwidth(c)
+            if cw + k > w:
+                break
+            acc.append(c)
+            cw += k
+        return ''.join(acc)
+
+    def _pad(s, w):
+        return s + ' ' * max(0, w - _dwidth(s))
+
+    def _wrap(text, w):
+        if w <= 1:
+            return [text]
+        rows, cur, cw = [], [], 0
+        for c in text:
+            k = _cwidth(c)
+            if cw + k > w and cur:
+                rows.append(''.join(cur))
+                cur, cw = [], 0
+            cur.append(c)
+            cw += k
+        rows.append(''.join(cur))
+        return rows
+
+    def main_loop(stdscr):
+        curses.curs_set(1)
+        curses.use_default_colors()
+        for i, col in enumerate((curses.COLOR_CYAN, curses.COLOR_YELLOW, curses.COLOR_GREEN,
+                                 curses.COLOR_MAGENTA, curses.COLOR_RED), 1):
+            curses.init_pair(i, col, -1)
+        CY, YE, GR, MA, RE = (curses.color_pair(i) for i in range(1, 6))
+        stdscr.keypad(True)
+        out = []
+        hist, buf, convo = [], [], []
+        st = {'pos': 0, 'hidx': 0, 'sel': 0, 'th': None, 't0': 0.0}
+
+        class Pane:
+            """sys.stdout/stderr 대체: 대화 영역에 기록 (화면 갱신은 메인 루프가 담당)."""
+            cur = ''
+
+            def write(self, s):
+                parts = s.split('\n')
+                for part in parts[:-1]:
+                    out.append(self.cur + part)
+                    self.cur = ''
+                    del out[:-600]
+                self.cur += parts[-1]
+                return len(s)
+
+            def flush(self):
+                pass
+
+            def isatty(self):
+                return False
+
+            def close(self):
+                if self.cur:
+                    out.append(self.cur)
+                    self.cur = ''
+
+        pane = Pane()
+
+        def put(y, x, s, n, attr=0):
+            """curses 는 화면 끝(오른쪽 아래) 쓰기에서 ERR 을 낸다 - 관용적으로 무시."""
+            if n <= 0:
+                return
+            try:
+                stdscr.addstr(y, x, _trunc(s, n), attr)
+            except curses.error:
+                pass
+
+        def menu_items():
+            t = ''.join(buf)
+            if st['th'] is not None or not t.startswith('/') or ' ' in t:
+                return []
+            return [n for n in menu_names if n.startswith(t[1:])][:8]
+
+        def build_rows(W):
+            rows = []
+            bw = max(30, min(W - 2, 66))
+            title = ' ✻ aiforeveryone '
+            rows.append(('╭─' + title + '─' * max(0, bw - 3 - _dwidth(title)) + '╮', 'banner'))
+            info = [f'  모델   {current_model()} ({model_label()})',
+                    f'  폴더   {os.getcwd()}',
+                    '  이음큐브 · 에이닷올 · 톡톡박사 · 로컬 모델']
+            for line in info:
+                rows.append(('│' + _pad(_trunc(line, bw - 2), bw - 2) + '│', 'banner'))
+            rows.append(('╰' + '─' * (bw - 2) + '╯', 'banner'))
+            rows.append(('  / 로 명령 · Enter 전송 · Esc 중단 · Ctrl-D 종료', 'dim'))
+            rows.append(('', 'sys'))
+            kind, infence = 'sys', False
+            for s in out + ([pane.cur] if pane.cur else []):
+                if s.lstrip().startswith('```'):
+                    infence = not infence
+                    k = 'code'
+                elif infence:
+                    k = 'code'
+                else:
+                    if s.startswith('> '):
+                        kind = 'user'
+                    elif s.startswith('● '):
+                        kind = 'ans'
+                    elif not s.strip() or not s.startswith('  '):
+                        kind = 'sys'
+                    k = kind
+                pl = 2 if s.startswith(('> ', '● ')) else len(s) - len(s.lstrip(' '))
+                for i, r in enumerate(_wrap(s[pl:], max(4, W - 2 - pl)) or ['']):
+                    rows.append(((s[:pl] if i == 0 else ' ' * pl) + r, k))
+            return rows
+
+        def draw_row(y, txt, kind, W):
+            x = 1
+            if kind == 'banner':
+                put(y, 0, txt, W - 1, CY | (curses.A_BOLD if '✻' in txt else 0))
+            elif kind == 'dim':
+                put(y, 0, txt, W - 1, curses.A_DIM)
+            elif kind == 'user':
+                if txt.startswith('> '):
+                    put(y, x, '>', 1, CY | curses.A_BOLD)
+                    put(y, x + 2, txt[2:], W - 4, curses.A_BOLD)
+                else:
+                    put(y, x, txt, W - 2, curses.A_BOLD)
+            elif kind == 'ans' and txt.startswith('● '):
+                put(y, x, '●', 1, GR | curses.A_BOLD)
+                put(y, x + 2, txt[2:], W - 4)
+            elif kind == 'code':
+                put(y, x, txt, W - 2, MA)
+            else:
+                put(y, x, txt, W - 2)
+
+        def draw():
+            stdscr.erase()
+            H, W = stdscr.getmaxyx()
+            if H < 9 or W < 32:
+                put(0, 0, '터미널 창이 너무 작습니다', W - 1)
+                stdscr.refresh()
+                return
+            busy = st['th'] is not None
+            items = menu_items()
+            st['sel'] = min(st['sel'], max(0, len(items) - 1))
+            extra = len(items) if items else (1 if busy else 0)
+            conv_h = H - 4 - extra
+            for i, (txt, kind) in enumerate(build_rows(W)[-conv_h:]):
+                draw_row(i, txt, kind, W)
+
+            by = H - 4          # 입력창 상단 y
+            if items:
+                for i, n in enumerate(items):
+                    line = f' /{n:<13} {CMD_HELP.get(n, "")}'
+                    attr = (CY | curses.A_BOLD | curses.A_REVERSE) if i == st['sel'] else curses.A_DIM
+                    put(by - len(items) + i, 1, _pad(line, W - 3), W - 3, attr)
+            elif busy:
+                secs = int(time.time() - st['t0'])
+                frame = SPINNER[int(time.time() * 10) % len(SPINNER)]
+                put(by - 1, 1, f'{frame} Running... ({secs}s · Esc 로 중단)', W - 3, YE | curses.A_BOLD)
+
+            bc = YE if busy else curses.A_DIM
+            label = f' {model_label()} '
+            put(by, 0, '╭' + '─' * (W - 2) + '╮', W, bc)
+            put(by, max(2, W - 3 - _dwidth(label)), label, W, CY | curses.A_BOLD)
+            put(by + 1, 0, '│', 1, bc)
+            put(by + 1, W - 1, '│', 1, bc)
+            put(by + 1, 2, '❯', 1, CY | curses.A_BOLD)
+            tw = W - 6
+            text = ''.join(buf)
+            pos = st['pos']
+            vs = 0
+            while vs < pos and _dwidth(text[vs:pos]) > tw - 1:
+                vs += 1
+            if text:
+                put(by + 1, 4, text[vs:], tw)
+            else:
+                put(by + 1, 4, '질문하거나 / 로 명령을 입력하세요', tw, curses.A_DIM)
+            put(by + 2, 0, '╰' + '─' * (W - 2) + '╯', W, bc)
+
+            left = ' ? /help · ↑↓ 기록 · Tab 완성'
+            right = f'{current_model()} '
+            put(H - 1, 0, left, W - 1, curses.A_DIM)
+            put(H - 1, max(len(left) + 1, W - 1 - _dwidth(right)), right, W - 1, curses.A_DIM)
+            try:
+                stdscr.move(by + 1, 4 + _dwidth(text[vs:pos]))
+            except curses.error:
+                pass
+            stdscr.refresh()
+
+        def start_job(fn):
+            CANCEL.clear()
+            st['t0'] = time.time()
+
+            def work():
+                oo, oe = sys.stdout, sys.stderr
+                sys.stdout = sys.stderr = pane
+                try:
+                    fn()
+                except SystemExit:
+                    pass
+                except Exception as e:
+                    pane.write(f'\n오류: {e}\n')
+                finally:
+                    sys.stdout, sys.stderr = oo, oe
+
+            th = threading.Thread(target=work, daemon=True)
+            st['th'] = th
+            th.start()
+
+        def run_in_terminal(fn):
+            curses.endwin()
+            try:
+                fn()
+            except (SystemExit, KeyboardInterrupt):
+                pass
+            except Exception as e:
+                out.append(f'오류: {e}')
+            try:
+                input('\n⏎ Enter 를 누르면 UI 로 돌아갑니다 ')
+            except (EOFError, KeyboardInterrupt):
+                pass
+            stdscr.clear()
+            stdscr.refresh()
+
+        def show_help():
+            out.append('  명령 (/ 로 시작, 또는 이름만 입력):')
+            for n in menu_names:
+                out.append(f'    /{n:<13} {CMD_HELP.get(n, "")}')
+            out.append('  그 외 일반 텍스트는 선택된 모델에 질문합니다.')
+            out.append('')
+
+        def submit(raw):
+            """한 줄 처리. False 를 돌려주면 종료."""
+            line = raw.strip()
+            if not line:
+                return True
+            hist.append(line)
+            st['hidx'] = len(hist)
+            if line.startswith('/'):
+                line = line[1:].strip()
+                if not line:
+                    out.append(f'> {raw.strip()}')
+                    show_help()
+                    return True
+                if line.split()[0] not in valid:
+                    out.append(f'> {raw.strip()}')
+                    out.append(f'  알 수 없는 명령: /{line.split()[0]}  (/ 만 입력하면 목록)')
+                    out.append('')
+                    return True
+            try:
+                toks = shlex.split(line)
+            except ValueError as e:
+                out.append(f'> {raw.strip()}')
+                out.append(f'  입력 오류: {e}')
+                return True
+            first = toks[0] if toks else ''
+            if first in ('quit', 'exit', 'q'):
+                return False
+            is_cmd = first in valid
+            if not is_cmd:
+                out.extend(question_text(line).split('\n'))
+                start_job(lambda: ask_local(line, convo, echo=False))
+                return True
+            out.append(f'> {raw.strip()}')
+            if first == 'help':
+                show_help()
+            elif first in ('clear', 'reset'):
+                convo.clear()
+                out.append('  ⎿ 대화 문맥 초기화')
+                if first == 'reset' and len(toks) > 1 and toks[1] == 'web':
+                    sites = toks[2:] or ['eeum', 'toktok']
+
+                    def reset_web():
+                        for site in sites:
+                            r = subprocess.run([ADOT_BIN, site, 'new'], capture_output=True, text=True, timeout=90)
+                            print('  ⎿ ' + ((r.stdout or r.stderr).strip() or f'{site}: 완료'))
+                    start_job(reset_web)
+                out.append('')
+            elif first in terminal_cmds:
+                run_in_terminal(lambda: (lambda a: a.fn(a))(parser.parse_args(toks)))
+            else:
+                def run_cmd():
+                    a = parser.parse_args(toks)
+                    a.fn(a)
+                    print()
+                start_job(run_cmd)
+            return True
+
+        def complete_menu(run=False):
+            items = menu_items()
+            if not items:
+                return False
+            name = items[st['sel']]
+            buf[:] = list('/' + name + ('' if run else ' '))
+            st['pos'] = len(buf)
+            return True
+
+        err_count = 0
+        while True:
+            th = st['th']
+            if th is not None and not th.is_alive():
+                st['th'] = None
+                pane.close()
+                if CANCEL.is_set():
+                    CANCEL.clear()
+            draw()
+            stdscr.timeout(100 if st['th'] is not None else -1)
+            try:
+                ch = stdscr.get_wch()   # 한글 등 다국어 입력을 위해 와이드 문자로 읽음
+            except curses.error:
+                if st['th'] is not None:
+                    continue            # 스피너 갱신용 타임아웃
+                err_count += 1          # 입력 없음/ERR (EOF 등) - 반복되면 종료
+                if err_count >= 3:
+                    return
+                continue
+            err_count = 0
+            busy = st['th'] is not None
+            pos = st['pos']
+
+            if isinstance(ch, str):
+                if ch in ('\n', '\r'):
+                    if busy:
+                        continue
+                    items = menu_items()
+                    text = ''.join(buf)
+                    if items and text != '/' + items[st['sel']]:
+                        complete_menu(run=True)
+                    line = ''.join(buf)
+                    buf.clear()
+                    st['pos'] = 0
+                    st['sel'] = 0
+                    if not submit(line):
+                        return
+                elif ch in ('\x7f', '\x08'):
+                    if pos > 0:
+                        del buf[pos - 1]
+                        st['pos'] = pos - 1
+                        st['sel'] = 0
+                elif ch == '\x03':      # Ctrl-C: 실행 중이면 중단, 아니면 입력 취소
+                    if busy:
+                        cancel_current()
+                    else:
+                        buf.clear()
+                        st['pos'] = 0
+                elif ch == '\x04':      # Ctrl-D: 종료
+                    return
+                elif ch == '\x1b':      # Esc: 실행 중이면 중단, 아니면 입력 취소
+                    if busy:
+                        cancel_current()
+                    else:
+                        buf.clear()
+                        st['pos'] = 0
+                elif ch == '\t':
+                    complete_menu()
+                elif ch == '\x15':      # Ctrl-U: 줄 지우기
+                    buf.clear()
+                    st['pos'] = 0
+                elif ch.isprintable():
+                    buf.insert(pos, ch)
+                    st['pos'] = pos + 1
+                    st['sel'] = 0
+            elif ch == curses.KEY_RESIZE:
+                continue
+            elif ch in (curses.KEY_BACKSPACE,):
+                if pos > 0:
+                    del buf[pos - 1]
+                    st['pos'] = pos - 1
+            elif ch == curses.KEY_DC:
+                if pos < len(buf):
+                    del buf[pos]
+            elif ch == curses.KEY_LEFT:
+                st['pos'] = max(0, pos - 1)
+            elif ch == curses.KEY_RIGHT:
+                st['pos'] = min(len(buf), pos + 1)
+            elif ch == curses.KEY_HOME:
+                st['pos'] = 0
+            elif ch == curses.KEY_END:
+                st['pos'] = len(buf)
+            elif ch in (curses.KEY_UP, curses.KEY_DOWN):
+                items = menu_items()
+                if items:
+                    st['sel'] = (st['sel'] + (-1 if ch == curses.KEY_UP else 1)) % len(items)
+                elif ch == curses.KEY_UP:
+                    if hist and st['hidx'] > 0:
+                        st['hidx'] -= 1
+                        buf[:] = list(hist[st['hidx']])
+                        st['pos'] = len(buf)
+                else:
+                    if st['hidx'] < len(hist) - 1:
+                        st['hidx'] += 1
+                        buf[:] = list(hist[st['hidx']])
+                    else:
+                        st['hidx'] = len(hist)
+                        buf.clear()
+                    st['pos'] = len(buf)
+
+    locale.setlocale(locale.LC_ALL, '')  # UTF-8 입력/표시 (한글 IME)
+    curses.wrapper(main_loop)
+
+
+def repl(parser):
+    """프롬프트 입력창: 서브커맨드 또는 로컬 모델과의 자유 대화."""
+    import shlex
+    print(f'✻ aiforeveryone · {current_model()} ({model_label()})')
+    print('  명령: ' + ', '.join(COMMANDS) + '  ·  일반 텍스트는 선택된 모델에 질문 (model 명령으로 변경)')
+    print('  대화 초기화: clear 또는 reset [web]  ·  종료: quit 또는 Ctrl-D\n')
+    history = []
+    while True:
+        try:
+            line = input('❯ ')
+        except (EOFError, KeyboardInterrupt):
+            print()
+            return
+        line = line.strip()
+        if not line:
+            continue
+        if line.startswith('/'):
+            line = line[1:].strip()
+            if not line:
+                print('명령: /' + ', /'.join(COMMANDS + ('reset', 'clear', 'quit', 'help')))
+                continue
+            if line.split()[0] not in COMMANDS + ('reset', 'clear', 'quit', 'exit', 'q', 'help'):
+                print(f'알 수 없는 명령: /{line.split()[0]}  (/만 입력하면 목록)')
+                continue
+        if line in ('quit', 'exit', 'q'):
+            return
+        if line in ('help', '?'):
+            parser.print_help()
+            continue
+        if line == 'clear' or line == 'reset' or line.startswith('reset '):
+            history.clear()
+            parts = line.split()
+            print('(대화 문맥 초기화)')
+            if len(parts) > 1 and parts[1] == 'web':
+                sites = parts[2:] or ['eeum', 'toktok']  # adot은 동기화 대상 보호를 위해 기본 제외
+                for site in sites:
+                    try:
+                        r = subprocess.run(['/usr/local/bin/webbridge', site, 'new'],
+                                           capture_output=True, text=True, timeout=60)
+                        print('  ' + ((r.stdout or r.stderr).strip() or f'{site}: 완료'))
+                    except Exception as e:
+                        print(f'  {site}: 오류 {e}')
+            continue
+        toks = shlex.split(line)
+        if toks[0] in COMMANDS:
+            try:
+                args = parser.parse_args(toks)
+                args.fn(args)
+            except SystemExit:
+                pass  # argparse가 이미 사용법/오류를 출력함
+        else:
+            ans = ask_local(line, history, echo=not sys.stdin.isatty())
+            if ans:
+                print(ans)
+
+
+def main():
+    ap = argparse.ArgumentParser(prog='aiforeveryone', description='개인 자동화 작업 통합 CLI (인자 없이 실행하면 프롬프트 입력창)')
+    sub = ap.add_subparsers(dest='cmd', required=True)
+    p = sub.add_parser('docs', help='문서 분석 결과 출력')
+    p.add_argument('--limit', type=int, default=8)
+    p.set_defaults(fn=cmd_docs)
+
+    p = sub.add_parser('widget', help='바탕화면 문서 위젯 재생성')
+    p.add_argument('--open', action='store_true')
+    p.set_defaults(fn=cmd_widget)
+
+    p = sub.add_parser('adot', help='에이닷올: 동기화 파일 확인 또는 브라우저 브리지(check/login/pull/ask)')
+    p.add_argument('--lines', type=int, default=12)
+    p.add_argument('--open', action='store_true')
+    p.add_argument('rest', nargs=argparse.REMAINDER,
+                   help='adot 브리지에 그대로 전달: check | login [--open] | pull [--out F] | ask "질문"')
+    p.set_defaults(fn=cmd_adot)
+
+    p = sub.add_parser('code', help='선택된 모델(에이닷올 등)에게 코딩을 요청하고 답변의 코드를 서버 파일로 반영')
+    p.add_argument('text', nargs='+', help='요청 내용')
+    p.add_argument('--dir', default='.', help='파일을 쓸 기준 폴더 (기본: 현재 폴더, 이 밖에는 쓰지 않음)')
+    p.add_argument('--with', dest='with_file', action='append', metavar='FILE', help='기존 파일 내용을 함께 전달 (수정 요청용, 반복 가능)')
+    p.add_argument('--out', help='답변에 코드블록이 하나뿐일 때 저장할 경로')
+    p.add_argument('--yes', action='store_true', help='확인 없이 반영')
+    p.add_argument('--dry-run', action='store_true', help='계획/diff 만 보고 쓰지 않음')
+    p.set_defaults(fn=cmd_code)
+
+    p = sub.add_parser('gmail', help='Gmail 에이전트 요약/실행')
+    p.add_argument('--organize', action='store_true', help='지금 정리 작업 실행')
+    p.add_argument('--dry-run', action='store_true')
+    p.add_argument('--lines', type=int, default=8)
+    p.set_defaults(fn=cmd_gmail)
+
+    p = sub.add_parser('monitor', help='Gmail 에이전트 상태 점검')
+    p.set_defaults(fn=cmd_monitor)
+
+    p = sub.add_parser('status', help='전체 상태 요약')
+    p.set_defaults(fn=cmd_status)
+
+    p = sub.add_parser('ask', help='로컬 모델에 한 번 질문')
+    p.add_argument('text', nargs='+', help='질문 내용')
+    p.set_defaults(fn=cmd_ask)
+
+    p = sub.add_parser('web', help='웹 브리지: web <site> check|pull|ask|chat|login|cookie (site: adot|eeum|toktok)')
+    p.add_argument('rest', nargs=argparse.REMAINDER)
+    p.set_defaults(fn=cmd_web)
+
+    p = sub.add_parser('cookie', help='외부 PC 쿠키 가져오기/확인: cookie [site] import|set|status|clear|snippet')
+    p.add_argument('rest', nargs=argparse.REMAINDER)
+    p.set_defaults(fn=cmd_cookie)
+
+    p = sub.add_parser('browser', help='CLI 전용 텍스트 브라우저')
+    p.add_argument('url')
+    p.set_defaults(fn=cmd_browser)
+
+    p = sub.add_parser('model', help='모델 목록/선택 (로컬 LM Studio + adot)')
+    p.add_argument('id', nargs='?', help='선택할 모델 id (생략 시 목록)')
+    p.set_defaults(fn=cmd_model)
+
+    p = sub.add_parser('cookies', help='쿠키 저장소: list | import <site> | clear [domain]')
+    p.add_argument('action', nargs='?', choices=['list', 'import', 'clear'])
+    p.add_argument('target', nargs='?')
+    p.set_defaults(fn=cmd_cookies)
+
+    p = sub.add_parser('login', help='임시 포트를 열어 내 PC 브라우저로 원격 로그인 → 세션 자동 저장 (site: adot|eeum|toktok)')
+    p.add_argument('site', nargs='?', default='adot')
+    p.add_argument('--host', help='바인드 주소 (기본 0.0.0.0, SSH 터널이면 127.0.0.1)')
+    p.add_argument('--port', type=int, help='임시 포트 (기본: 빈 포트 자동 선택)')
+    p.add_argument('--timeout', type=int, help='대기 시간(초, 기본 600)')
+    p.add_argument('--paste', action='store_true', help='원격 로그인 대신 쿠키 붙여넣기 방식')
+    p.set_defaults(fn=cmd_login)
+
+    for m in WEB_MODELS:
+        p = sub.add_parser(f'login-{m}', help=f'{WEB_MODEL_NAMES[m]} 임시 포트 원격 로그인')
+        p.add_argument('--host', help='바인드 주소 (SSH 터널이면 127.0.0.1)')
+        p.add_argument('--port', type=int, help='임시 포트 (기본: 자동)')
+        p.add_argument('--timeout', type=int, help='대기 시간(초, 기본 600)')
+        p.add_argument('--paste', action='store_true', help='쿠키 붙여넣기 방식')
+        p.set_defaults(fn=cmd_login, site=m)
+
+    if len(sys.argv) == 1:
+        if sys.stdin.isatty() and sys.stdout.isatty():
+            agent_ui(ap)   # 전용 에이전트 UI (터미널)
+        else:
+            repl(ap)       # 파이프/비대화형
+        return
+    args = ap.parse_args()
+    rc = args.fn(args)
+    if isinstance(rc, int) and rc != 0:
+        sys.exit(rc)
+
+
+if __name__ == '__main__':
+    main()
