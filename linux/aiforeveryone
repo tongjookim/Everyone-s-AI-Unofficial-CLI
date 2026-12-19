@@ -902,7 +902,7 @@ def agent_ui(parser):
         def build_rows(W):
             rows = []
             bw = max(30, min(W - 2, 66))
-            title = ' ✻ aiforeveryone '
+            title = ' ✻ aiforeveryone · 모두의 AI 비공식 CLI '
             rows.append(('╭─' + title + '─' * max(0, bw - 3 - _dwidth(title)) + '╮', 'banner'))
             info = [f'  모델   {current_model()} ({model_label()})',
                     f'  폴더   {os.getcwd()}',
@@ -1267,7 +1267,7 @@ def agent_ui(parser):
 def repl(parser):
     """프롬프트 입력창: 서브커맨드 또는 로컬 모델과의 자유 대화."""
     import shlex
-    print(f'✻ aiforeveryone · {current_model()} ({model_label()})')
+    print(f'✻ aiforeveryone · 모두의 AI 비공식 CLI · {current_model()} ({model_label()})')
     print('  명령: ' + ', '.join(COMMANDS) + '  ·  일반 텍스트는 선택된 모델에 질문 (model 명령으로 변경)')
     print('  대화 초기화: clear 또는 reset [web]  ·  종료: quit 또는 Ctrl-D\n')
     history = []
