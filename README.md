@@ -52,6 +52,7 @@ REPL 안에서는 `status`, `docs`, `gmail`, `browser`, `web`, `model`, `reset` 
 ## Linux / 헤드리스 서버용 (`linux/`)
 
 브라우저가 없는 서버에서 쓰는 버전입니다. macOS 버전과 별개이며, `webbridge` 를 **Python + Playwright** 로 구현했습니다 (`linux/webbridge.py`).
+개인 자동화 명령(문서 위젯, Gmail 에이전트 등)은 포함하지 않은 공개용 구성입니다.
 
 ### 설치
 
